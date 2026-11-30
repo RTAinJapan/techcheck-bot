@@ -8,5 +8,6 @@ config.yaml
 mic/
 vdoninja/
 logs/
+release/
 google-service-account*.json
 .env

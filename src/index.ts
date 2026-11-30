@@ -139,10 +139,13 @@ async function main(): Promise<void> {
         log("止めます");
         rx.stop();
         void webcam?.stop();
-        void client.destroy().finally(() => {
+        const exit = () => {
             store.close();
             process.exit(0);
-        });
+        };
+        // ログインの途中で止めると、destroy が終わらないことがある。そのときも 5 秒で終える
+        setTimeout(exit, 5_000).unref();
+        void client.destroy().finally(exit);
     };
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);

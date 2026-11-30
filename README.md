@@ -32,6 +32,20 @@
 
 ### bot
 
+bot を動かす PC には、Release の資材を置く。
+
+1. [Releases](https://github.com/RTAinJapan/techcheck-bot/releases) から `techcheck-bot-v<版>.zip` を落とし、置きたい場所に展開する。中身は次のとおり。
+   - `index.js` (bot の本体)
+   - `messages/` (案内の文言)
+   - `node_modules/playwright-core/` (VDO.ninja のページを開くのに使う)
+   - `config.example.yaml`
+   - `ecosystem.config.cjs` (pm2 の設定)
+   - `package.json`
+2. 展開したフォルダで、`config.example.yaml` を `config.yaml` に写す。
+3. Google のサービスアカウントのキー (JSON ファイル) も、同じフォルダに置く。
+
+ソースから動かすときは、このリポジトリのフォルダで次を実行する。
+
 ```sh
 npm ci
 npm run build
@@ -191,12 +205,16 @@ google:
 
 ## 動かす
 
+本番では pm2 で動かす (下の「pm2 で動かす」)。手で動かすときは、Release の資材のフォルダで次を実行する。
+
 ```sh
-npm start
+node index.js
 ```
 
+ソースから動かすときは `npm start`。
+
 - 起動のとき、AWS のアクセスキーで `flows` の各フローを読めるかと、bot の使う操作 (フローの開始・停止を含む) が許可されているかを確かめて、コンソールに出す (`AWS: フロー flow-a を読めました (STANDBY)`、`AWS: 権限: bot の使う操作は、すべて許可されています`)。「読めません」「権限が足りません」と出たら、そのフローのテストは失敗するので、キーとポリシーを確かめる。
-- 設定ファイルは、今いるフォルダの `config.yaml`。別のファイルを使うには `node dist/src/index.js path/to/config.yaml` か、環境変数 `TECHCHECK_CONFIG`。
+- 設定ファイルは、今いるフォルダの `config.yaml`。別のファイルを使うには `node index.js path/to/config.yaml` (ソースからなら `node dist/src/index.js path/to/config.yaml`) か、環境変数 `TECHCHECK_CONFIG`。
 - 起動すると、設定したサーバに `/techcheck` を登録する (すぐ反映される)。
 - 動きはコンソールに出る: 起動したときの設定と枠、受け付けたコマンドとボタンとその返事、テストの進み具合、スレッドに書いたこと、運営への通知、エラー。運営への通知のチャンネルや webhook を見なくても、何が起きたかを追える。トークンなどの秘密は出さない。
 - 止めるには Ctrl+C。進行中のテスト、待ちの列、枠の設定は `db.path` のファイルに残り、起動し直すと続きから進む。
@@ -210,16 +228,14 @@ npm start
 
 本番では pm2 で動かす。落ちたときに pm2 が起動し直し、ログをファイルに残す。pm2 はグローバルに入れておく (`npm install -g pm2`)。
 
-起動する (このフォルダで実行する):
+起動する (Release の資材のフォルダで実行する。ソースからなら、`npm ci` と `npm run build` のあとに、このリポジトリのフォルダで実行する):
 
 ```sh
-npm ci
-npm run build
 pm2 start ecosystem.config.cjs
 pm2 save
 ```
 
-- 設定ファイルは、このフォルダの `config.yaml`。別のファイルを使うときは、環境変数 `TECHCHECK_CONFIG` に場所を入れてから `pm2 start`。
+- 設定ファイルは、そのフォルダの `config.yaml`。別のファイルを使うときは、環境変数 `TECHCHECK_CONFIG` に場所を入れてから `pm2 start`。
 - 起動できたかは、`pm2 logs techcheck-bot` で、`Discord: … でログインしました` と `AWS: フロー … を読めました` が出ることで確かめる。
 
 ふだんの操作:
@@ -230,12 +246,22 @@ pm2 save
 | ログを見る | `pm2 logs techcheck-bot` (ファイルは `logs/bot.log`) |
 | 止める | `pm2 stop techcheck-bot` |
 | 起動し直す (設定ファイルを変えたとき) | `pm2 restart techcheck-bot` |
-| 新しい版にする | `git pull`、`npm ci`、`npm run build`、`pm2 restart techcheck-bot` |
+| 新しい版にする | 下の「新しい版にする」 |
 | pm2 から外す | `pm2 delete techcheck-bot`、`pm2 save` |
 
 - `pm2 start` の前に、bot がほかで動いていないかを確かめる (`npm start` で動かしているものなど)。同じトークンで 2 つ動かすと、返事が衝突する。
 - PC を起動し直したら、`pm2 resurrect` で、`pm2 save` したときの bot を起動する。
 - ログは大きくなり続けるので、`pm2 install pm2-logrotate` で分けて古いものを消す。
+
+新しい版にする:
+
+1. `pm2 stop techcheck-bot`
+2. 新しい版の zip を、今のフォルダに上書きで展開する。
+   - `config.yaml`、サービスアカウントのキー、`db.path` のファイル (進行中のテストと待ちの列)、`mic/`、`vdoninja/`、`logs/` は zip に入っていないので、そのまま残る。
+   - `messages/` は新しい版のものになる。文言を書き換えて使っているときは、`i18n.dir` で別のフォルダを指しておく。
+3. `pm2 restart techcheck-bot`
+
+ソースからなら、`git pull`、`npm ci`、`npm run build`、`pm2 restart techcheck-bot`。
 
 ## 使い方
 
