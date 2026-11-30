@@ -206,6 +206,37 @@ npm start
   - 結果の通知 (テストが終わったとき): `notify.webhookUrl` の webhook で送る。
 - シートの 1 行目が空なら、bot が見出しを書く。
 
+### pm2 で動かす
+
+本番では pm2 で動かす。落ちたときに pm2 が起動し直し、ログをファイルに残す。pm2 はグローバルに入れておく (`npm install -g pm2`)。
+
+起動する (このフォルダで実行する):
+
+```sh
+npm ci
+npm run build
+pm2 start ecosystem.config.cjs
+pm2 save
+```
+
+- 設定ファイルは、このフォルダの `config.yaml`。別のファイルを使うときは、環境変数 `TECHCHECK_CONFIG` に場所を入れてから `pm2 start`。
+- 起動できたかは、`pm2 logs techcheck-bot` で、`Discord: … でログインしました` と `AWS: フロー … を読めました` が出ることで確かめる。
+
+ふだんの操作:
+
+| すること | コマンド |
+| --- | --- |
+| 動いているかを見る | `pm2 status` |
+| ログを見る | `pm2 logs techcheck-bot` (ファイルは `logs/bot.log`) |
+| 止める | `pm2 stop techcheck-bot` |
+| 起動し直す (設定ファイルを変えたとき) | `pm2 restart techcheck-bot` |
+| 新しい版にする | `git pull`、`npm ci`、`npm run build`、`pm2 restart techcheck-bot` |
+| pm2 から外す | `pm2 delete techcheck-bot`、`pm2 save` |
+
+- `pm2 start` の前に、bot がほかで動いていないかを確かめる (`npm start` で動かしているものなど)。同じトークンで 2 つ動かすと、返事が衝突する。
+- PC を起動し直したら、`pm2 resurrect` で、`pm2 save` したときの bot を起動する。
+- ログは大きくなり続けるので、`pm2 install pm2-logrotate` で分けて古いものを消す。
+
 ## 使い方
 
 配信者が使うのは `/techcheck start` だけで、あとはスレッドの中のボタンで進める。運営のコマンドは、運営のロール (`discord.staffRoleId`) を持つ人だけが使える。

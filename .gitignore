@@ -7,5 +7,6 @@ dist/
 config.yaml
 mic/
 vdoninja/
+logs/
 google-service-account*.json
 .env

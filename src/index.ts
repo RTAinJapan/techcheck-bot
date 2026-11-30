@@ -132,7 +132,10 @@ async function main(): Promise<void> {
         void handler.handle(i);
     });
 
+    let stopping = false;
     const stop = () => {
+        if (stopping) return;
+        stopping = true;
         log("止めます");
         rx.stop();
         void webcam?.stop();
@@ -143,6 +146,10 @@ async function main(): Promise<void> {
     };
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
+    // pm2 の shutdown_with_message (Windows ではシグナルを送れないので、pm2 はメッセージで知らせる)
+    process.on("message", (m) => {
+        if (m === "shutdown") stop();
+    });
 
     await client.login(config.discord.token);
 }
