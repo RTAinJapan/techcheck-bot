@@ -29,3 +29,5 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      # Release の資材 (1 つの index.js) を作れるか
+      - run: npm run bundle

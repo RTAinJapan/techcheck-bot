@@ -27,7 +27,29 @@ npm run typecheck
 
 `test/webcam.test.ts` だけは、実際のブラウザ (Chrome 系) を画面なしで起動し、ページの中で WebRTC を繋いで、`src/adapters/webcam.ts` が映像を見つけられるかを確かめる。ブラウザが見つからなければ飛ばす。場所は環境変数 `TECHCHECK_TEST_BROWSER` で指せる。
 
-CI (`.github/workflows/ci.yml`) でも、型の確認・試験・ビルドを回す。CI が使うのは、自動で発行される `GITHUB_TOKEN` の `contents: read` だけで、リポジトリのシークレットは要らない。
+CI (`.github/workflows/ci.yml`) でも、型の確認・試験・ビルドと、Release の資材を作れるか (`npm run bundle`) を回す。CI が使うのは、自動で発行される `GITHUB_TOKEN` の `contents: read` だけで、リポジトリのシークレットは要らない。
+
+## Release を作る
+
+1. `package.json` の `version` を上げて、main にマージする。
+2. main で、その版のタグを付けて push する。
+
+   ```sh
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+3. `.github/workflows/release.yml` が、試験のあとに資材を作り、Release に `techcheck-bot-v0.2.0.zip` を置く。タグと `package.json` の版が違えば、作らずに失敗する。
+
+手元で資材を作るときは `npm run bundle`。`release/techcheck-bot/` にできる。
+
+資材の作り方 (`scripts/bundle.mjs`):
+
+- `src/index.ts` から、依存も含めて esbuild で 1 つの `index.js` (CommonJS) にまとめる。DB は Node の `node:sqlite` なので、ネイティブのモジュールは無い。
+- playwright-core だけはまとめず、`node_modules/playwright-core/` をそのまま入れる。playwright-core は自分の `package.json` と `browsers.json` を、パッケージの中の場所から読むので、まとめると起動できない。依存の無いパッケージなので、写すだけで動く。
+- discord.js が入っていれば使う `zlib-sync`、`bufferutil`、`utf-8-validate` は入れない (無くても動く)。
+- `package.json` は、`index.js` を CommonJS として読ませるために置く (上のフォルダに `"type": "module"` の package.json があっても)。版もここに残る。
+- `messages/`、`config.example.yaml`、`ecosystem.config.cjs` を写す。`ecosystem.config.cjs` は、`index.js` があればそれを、無ければ `dist/src/index.js` を動かす。
 
 ## ログ
 
@@ -84,7 +106,8 @@ Discord の権限の名前は、README と createToken.md では Developer Porta
 | 「録画と録音を Google ドライブに上げる」と、「トークンと権限」の Google ドライブ | `src/adapters/drive.ts` (OAuth スコープは `https://www.googleapis.com/auth/drive`。フォルダを作る、再開できるアップロード)、`src/service.ts` (`finish` が仕事を積み、`pumpUploads` / `runUpload` が裏で上げる)、`src/record.ts` (`driveColumn`) |
 | 「トークンと権限」の denpachan と、「denpachan」の準備 | `src/adapters/receiver.ts` (繋ぎ方とトークン)、`src/service.ts` (呼ぶメソッド: `startChannel`、`stopChannel`、`setRecording`、`patchChannel`)、`src/config.ts` (loopback 以外ではトークンが必須) |
 | 「準備」の設定ファイル (`${環境変数名}`、相対パス)、「動かす」の設定ファイルの場所 | `src/config.ts` の `expandEnv`、`src/index.ts` の `main` |
-| 「pm2 で動かす」 | `ecosystem.config.cjs` (名前、ログの場所、止めるときの待ち時間)、`src/index.ts` の `stop` (pm2 が送る `shutdown` のメッセージでも止まる) |
+| 「pm2 で動かす」 | `ecosystem.config.cjs` (名前、動かすファイル、ログの場所、止めるときの待ち時間)、`src/index.ts` の `stop` (pm2 が送る `shutdown` のメッセージでも止まる) |
+| 「準備」の bot の Release の資材の中身、「新しい版にする」の zip に入っていないもの | `scripts/bundle.mjs` (資材に入れるもの) |
 | 「使い方」のコマンドの表 | `src/discord/commands.ts` (定義)、`src/discord/bot.ts` の `InteractionHandler` (運営のロールの確認) |
 | 「denpachan」の、受信の設定を bot に入れさせる (`denpachan.configure`、`flows[].output`) | `src/service.ts` (`srtSourceFor`、`prepare`、`goRtmp`、`slotMismatches`)、`src/adapters/receiver.ts` (`hello` の `allowConfigure`)、`src/adapters/aws.ts` (フローの出力) |
 | 「web カメラとマイクを確かめる」と「マイクの声を録音する」 | 使うかの質問は `src/service.ts` (`askUsage`、`onUsage`、`waitUsage`、`tickAwaitingUsage`、`afterUsage`。使うかの判断は `cameraWanted` / `micWanted` / `vdoWanted`)、`src/record.ts` (`describeUsage`、「web カメラとマイクの申告」の列)。VDO.ninja は `src/adapters/webcam.ts` (playwright-core でブラウザを起動し、`<video>` と WebRTC の統計を読む)、`src/service.ts` (`askWebcam`、`tickAwaitingWebcam`、`watchWebcam`、`summarizeWebcam`、`onButton` の `webcam-skip`。マイクの声の録音は `promptWebcamVoice`、`recordVoice`、`onButton` の `step-start` と `voice-skip`。マイクを使わない人の手順の数は `stepsOf`)、`src/checks.ts` (`micStep`。文言は `messages/*.yaml` の `steps.voice`)、`src/adapters/level.ts` (ffmpeg で音量と波形)、`src/config.ts` (`vdoninja`、`mic`)、`src/record.ts` (`describeWebcam`、「web カメラの録画」の列)。録画は `webcam.ts` の `startRecording` / `close` と、`service.ts` の `keepWebcamRecording` / `closeWebcam` |

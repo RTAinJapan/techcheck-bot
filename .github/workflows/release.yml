@@ -1,0 +1,38 @@
+# v で始まるタグを push したら、Release の資材 (techcheck-bot-<タグ>.zip) を作って GitHub の Release に置く。
+# 手順は docs/development.md の「Release を作る」
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - name: タグと package.json の版がそろっているか
+        run: |
+          version="v$(node -p 'require("./package.json").version')"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "タグ $GITHUB_REF_NAME と package.json の版 $version が違います"
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run bundle
+      - name: zip にする
+        run: cd release && zip -qr "../techcheck-bot-$GITHUB_REF_NAME.zip" techcheck-bot
+      - name: Release を作る
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "techcheck-bot-$GITHUB_REF_NAME.zip" --title "$GITHUB_REF_NAME" --generate-notes
