@@ -68,6 +68,16 @@ guide:
     3. Start streaming in OBS. We will tell you when it arrives.
     This URL is for the stream test only. At the event, use the URL we send you then.
     Next we check video, then audio (10-15 minutes in total).
+  # When the staff switched to RTMP while preparing (`/techcheck rtmp`). Shown instead of the SRT guide (first)
+  firstRtmp: |-
+    **Let's start your stream test.** This stream test uses RTMP.
+    1. Make sure you are using the OBS settings we provided (**{profile}**). Output: {width}x{height} / {fps} fps / {bitrate} kbps / keyframe interval {keyframe} s.
+    2. In OBS, open Settings > Stream and set the server and stream key as follows.
+    Server: `{url}`
+    Stream key: `{key}`
+    3. Start streaming in OBS and press "Done". We will tell you when it arrives.
+    This server and stream key are for the stream test only. At the event, use the ones we send you then.
+    Next we check video, then audio (10-15 minutes in total).
 
 wait:
   arrived: "Your stream is arriving. Keep streaming for about 2 minutes (moving around in the game makes it easier to check)."
