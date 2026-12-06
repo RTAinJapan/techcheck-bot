@@ -558,6 +558,8 @@ export class TechcheckService {
             const s = this.sessions.find((x) => x.userId === userId);
             if (!s) return "その配信者のテストは進行中ではありません";
             if (s.protocol === "rtmp" || s.pending?.kind === "rtmp") return "すでに RTMP です";
+            // 準備の間 (まだ SRT の案内を出していない) に、RTMP の枠が使えないなら、何もしない (SRT のまま進める)
+            if (s.phase === "preparing" && !this.rtmpAvailable()) return "RTMP の枠が使えません (止めているか、ほかの人が使っています)。SRT のまま進めます";
             await this.goRtmp(s, "運営の指示");
             this.save();
             return `${s.displayName} を RTMP に案内しました`;
@@ -703,6 +705,31 @@ export class TechcheckService {
             return true;
         };
         const tag = `準備 (${s0.displayName})`;
+        /**
+         * 準備の間に、運営が RTMP に切り替えた (`/techcheck rtmp`。goRtmp が phase を変える) か。
+         * そのときは SRT の案内を出さない (出すと、RTMP で進んでいるテストが「配信の開始を待つ」に戻ってしまう)
+         */
+        const movedToRtmp = (): boolean => {
+            const s = get();
+            return s !== undefined && s.phase !== "preparing";
+        };
+        /** RTMP に移ったので、SRT の枠を空ける。flowStatus は、いまのフローの状態 (ACTIVE なら、bot が開始したフローを止める) */
+        const leaveSrt = async (flowStatus: string | undefined): Promise<void> => {
+            await this.locked(async () => {
+                const s = get();
+                if (!s) return;
+                this.log(`${tag}: 準備の間に RTMP に移ったので、SRT の案内は出さずに、SRT の枠を空けます`);
+                const releasedBefore = s.srt.released;
+                s.srt.startedFlow = startedFlow;
+                // RTMP が先に届いていれば、releaseSrt は済んでいる。そのときフローは開始の途中で、止められていないことがあるので、止め直す
+                await this.releaseSrt(s);
+                if (releasedBefore) {
+                    if (channelStarted) await this.stopChannel(channel);
+                    if (startedFlow && flowStatus === "ACTIVE") await this.d.flow.stop(flowCfg.arn).catch((e) => this.log(`StopFlow: ${errorText(e)}`));
+                }
+                this.save();
+            });
+        };
         try {
             let info = await this.d.flow.describe(flowCfg.arn);
             this.log(`${tag}: フロー ${flowCfg.name} は ${info.status}`);
@@ -723,12 +750,21 @@ export class TechcheckService {
                 const until = this.now() + kFlowStartWaitMs;
                 while (info.status !== "ACTIVE") {
                     if (await cancelled()) return;
-                    if (this.now() > until) throw new Error(`フローが ACTIVE になりません (${info.status})`);
+                    // RTMP に移ったあと、フローが開始の途中でなくなった (releaseSrt が止めた) なら、もう待たない
+                    if (movedToRtmp() && info.status !== "STARTING") return leaveSrt(info.status);
+                    if (this.now() > until) {
+                        if (movedToRtmp()) {
+                            await this.ops(`フロー ${flowCfg.name} が ACTIVE になりません (${info.status})。テストは RTMP で進んでいます。フローが動いたままになっていないか、確かめてください`);
+                            return leaveSrt(info.status);
+                        }
+                        throw new Error(`フローが ACTIVE になりません (${info.status})`);
+                    }
                     await (this.d.sleep ?? sleep)(5_000);
                     info = await this.d.flow.describe(flowCfg.arn);
                 }
             }
             if (await cancelled()) return;
+            if (movedToRtmp()) return leaveSrt(info.status);
             if (!info.ingestIp || !info.ingestPort) throw new Error("フローの ingest の IP / ポートが分かりません");
             const domainProblem = await this.domainProblem(flowCfg.domain, info.ingestIp);
             if (domainProblem) throw new Error(domainProblem);
@@ -742,16 +778,29 @@ export class TechcheckService {
             channelStarted = true;
             await this.d.rx.call("startChannel", { ch: channel });
             await this.d.rx.call("setRecording", { ch: channel, enabled: true });
+            if (movedToRtmp()) return leaveSrt(info.status);
+            let guided = false;
             await this.locked(async () => {
                 if (await cancelled()) return;
                 const s = get()!;
                 s.srt.startedFlow = startedFlow;
+                // チャンネルを始めている間に RTMP に移った: 案内は出さない (枠を空けるのは、ロックの外の leaveSrt)
+                if (s.phase !== "preparing") return;
                 s.recordStartAt = this.now();
                 await this.postGuide(s, info.ingestPort!);
+                guided = true;
                 this.save();
             });
+            if (!guided && movedToRtmp()) return leaveSrt(info.status);
         } catch (e) {
             this.log(`${tag}: 失敗しました: ${errorText(e)}`);
+            // RTMP に移ったあとの SRT の準備の失敗は、テストを止めない (SRT の枠は止める。運営が直す)
+            if (movedToRtmp()) {
+                await this.locked(async () => {
+                    if (get()) await this.blockSlot(get()!.srt.slot, [errorText(e)]);
+                });
+                return leaveSrt(undefined);
+            }
             await this.locked(async () => {
                 if (await cancelled()) return;
                 const s = get()!;
@@ -1112,7 +1161,8 @@ export class TechcheckService {
         const image = await this.still(s);
         // web カメラを使うなら、先にカメラを届けてもらい、両方を送っている状態で計測する (設計書 §5.9)
         const webcam = this.d.webcam !== undefined && !s.webcam;
-        await this.post(s, { content: this.t(s.lang, webcam ? "wait.arrivedWebcam" : "wait.arrived"), image: image ? { name: "stream.jpg", data: image } : undefined });
+        const arrived = webcam ? "wait.arrivedWebcam" : s.protocol === "rtmp" ? "rtmp.arrived" : "wait.arrived";
+        await this.post(s, { content: this.t(s.lang, arrived), image: image ? { name: "stream.jpg", data: image } : undefined });
         if (s.protocol === "srt" && !s.metadataChecked) {
             s.metadataChecked = true;
             const md = await this.d.flow.metadata(s.srt.flowArn).catch(() => undefined);
@@ -1462,8 +1512,22 @@ export class TechcheckService {
             this.log(`RTMP の枠の開始: ${errorText(e)}`);
         }
         const r = this.cfg.rtmp;
+        const e = this.cfg.guide.expected;
+        // 準備の間 (SRT の案内をまだ出していない) なら、「SRT では安定しないので」ではなく、最初の案内として出す
+        const first = s.phase === "preparing";
         const msgId = await this.post(s, {
-            content: this.t(s.lang, "rtmp.ask", { url: `rtmp://${r.domain}/${r.app}`, key: r.key }),
+            content: first
+                ? this.t(s.lang, "guide.firstRtmp", {
+                      url: `rtmp://${r.domain}/${r.app}`,
+                      key: r.key,
+                      profile: this.cfg.guide.obsProfile,
+                      width: e.width,
+                      height: e.height,
+                      fps: e.fps,
+                      bitrate: e.bitrateKbps,
+                      keyframe: e.keyframeSec,
+                  })
+                : this.t(s.lang, "rtmp.ask", { url: `rtmp://${r.domain}/${r.app}`, key: r.key }),
             buttons: [this.btn(s, "set", "button.set", "primary"), this.btn(s, "abort", "button.abort", "danger")],
         });
         s.pending = { kind: "rtmp", askedAt: this.now(), messageId: msgId, pressed: false, reminded: false };
@@ -1496,8 +1560,14 @@ export class TechcheckService {
                 s.pending = undefined;
                 s.protocol = "rtmp";
                 await this.releaseSrt(s);
-                await this.post(s, { content: this.t(s.lang, "rtmp.arrived") });
                 s.rx.lastStatus = "live";
+                // 初めて届いた (準備の間に RTMP に切り替えて、SRT では届いていない): 配信が届いたときと同じに進める (静止画、web カメラ)
+                if (s.connectedAt === undefined) {
+                    s.connectedAt = now;
+                    await this.onConnected(s);
+                    return;
+                }
+                await this.post(s, { content: this.t(s.lang, "rtmp.arrived") });
                 this.startMeasuring(s, Math.floor(now / 1000));
                 return;
             }

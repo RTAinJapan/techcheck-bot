@@ -1055,6 +1055,103 @@ describe("latency の調整と RTMP", () => {
     });
 });
 
+describe("準備の間に RTMP に切り替える", () => {
+    /** フローの開始を、release を呼ぶまで STARTING のまま止めておく (stopWhileStarting: 開始の途中は止められない MediaConnect) */
+    function holdFlow(w: World, stopWhileStarting = true) {
+        let release!: () => void;
+        const gate = new Promise<void>((r) => (release = r));
+        const describe = w.flow.describe.bind(w.flow);
+        w.flow.start = async () => {
+            w.flow.started++;
+            w.flow.status = "STARTING";
+        };
+        w.flow.describe = async (arn) => {
+            if (w.flow.status === "STARTING") {
+                await gate;
+                if (w.flow.status === "STARTING") w.flow.status = "ACTIVE";
+            }
+            return describe(arn);
+        };
+        if (!stopWhileStarting) {
+            const stop = w.flow.stop.bind(w.flow);
+            w.flow.stop = async () => {
+                if (w.flow.status === "STARTING") throw new Error("flow is STARTING");
+                return stop();
+            };
+        }
+        return () => release();
+    }
+
+    it("SRT の案内を出さずに RTMP で始め、フローが動いたら止めて、SRT の枠を次の人に回す", async () => {
+        const w = makeWorld();
+        const release = holdFlow(w);
+        await w.service.start(U1, "C-test", undefined, "ja");
+        await w.flush();
+        const thread = w.chat.threads[0]!.id;
+        assert.match(await w.service.forceRtmp("U1"), /RTMP に案内しました/);
+        const first = w.chat.texts(thread).find((x) => x.includes("この配信テストは RTMP で行います"));
+        assert.ok(first, w.chat.texts(thread).join("\n"));
+        assert.ok(first.includes("rtmp://rtmp.example.jp/live") && first.includes("key-1"));
+        assert.ok(!w.chat.texts(thread).some((x) => x.includes("SRT では安定しない")));
+        assert.match(await w.service.start(U2, "C-test", undefined, "ja"), /1 番目/);
+
+        // フローが ACTIVE になっても、SRT の案内は出さず、チャンネルも始めず、bot が開始したフローを止める
+        release();
+        await w.flush();
+        await w.run(1);
+        assert.ok(!w.chat.texts(thread).some((x) => x.includes("srt://")), w.chat.texts(thread).join("\n"));
+        assert.ok(!w.rx.calls.some((c) => c.method === "startChannel" && c.params.ch === 7));
+        assert.equal(w.flow.stopped, 1);
+        assert.equal(w.flow.status, "STANDBY");
+        assert.equal(w.chat.called[0]?.userId, "U2", "SRT の枠が空いたので次の人に知らせる");
+
+        // RTMP で届いたら、配信が届いたときと同じに進み、判定のあとチェックに進む (チェックは 1 回だけ)
+        await press(w, thread, "set");
+        await w.run(2, () => w.rx.live(8));
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("RTMP で届きました")));
+        await w.run(65, () => w.rx.live(8));
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("RTMP で映像は問題なく届いています")));
+        await w.run(30, () => w.rx.live(8));
+        assert.equal(w.chat.texts(thread).filter((x) => x.includes("次に、音声とその他の確認")).length, 1);
+        assert.ok(!w.chat.texts(thread).some((x) => x.includes("srt://")));
+    });
+
+    it("フローの開始の途中で RTMP が届いても、フローが動いたら止め直し、テストは止めない", async () => {
+        const w = makeWorld();
+        const release = holdFlow(w, false);
+        await w.service.start(U1, "C-test", undefined, "ja");
+        await w.flush();
+        const thread = w.chat.threads[0]!.id;
+        await w.service.forceRtmp("U1");
+        await press(w, thread, "set");
+        await w.run(2, () => w.rx.live(8));
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("RTMP で届きました")));
+        // 開始の途中なので、止められていない
+        assert.equal(w.flow.status, "STARTING");
+
+        release();
+        await w.flush();
+        assert.equal(w.flow.status, "STANDBY", "ACTIVE になったら止め直す");
+        await w.run(65, () => w.rx.live(8));
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("RTMP で映像は問題なく届いています")));
+        assert.ok(!w.chat.texts(thread).some((x) => x.includes("srt://")));
+        assert.ok(!w.chat.opsLog.some((l) => l.includes("止めました")), "SRT の枠は止めない");
+    });
+
+    it("RTMP の枠が使えなければ、切り替えずに SRT のまま進める", async () => {
+        const w = makeWorld();
+        const release = holdFlow(w);
+        await w.service.slotEnable("rtmp", false);
+        await w.service.start(U1, "C-test", undefined, "ja");
+        await w.flush();
+        const thread = w.chat.threads[0]!.id;
+        assert.match(await w.service.forceRtmp("U1"), /RTMP の枠が使えません/);
+        release();
+        await w.flush();
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("srt://")));
+    });
+});
+
 describe("準備と枠", () => {
     it("ドメインが別のフローを指していたら始めず、枠を止めて列の先頭に戻す", async () => {
         const w = makeWorld();
