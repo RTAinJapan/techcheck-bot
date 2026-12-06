@@ -365,7 +365,7 @@ i18n:
 | `/techcheck status [配信者]` | 運営 | 進行中のテストの段階と数字 (MediaConnect と denpachan の両方) を出す |
 | `/techcheck shot <配信者>` | 運営 | 配信の静止画を貼る (denpachan の録画から。§3.1 の「配信の静止画」) |
 | `/techcheck latency <配信者> <us>` | 運営 | 配信者に案内する latency を手で決める (自動の途中でも)。値は μs (OBS の URL に入れる値。180 ms なら 180000)。`/techcheck latency-receiver <ch> <ms>` は denpachan 側 (MediaConnect → 運営の区間) で、denpachan の設定と画面に合わせて、これだけは ms |
-| `/techcheck rtmp <配信者>` | 運営 | RTMP (ECS の RTMP サーバ) の案内に切り替える (自動の判定を待たずに) |
+| `/techcheck rtmp <配信者>` | 運営 | RTMP (ECS の RTMP サーバ) の案内に切り替える (自動の判定を待たずに)。準備の間 (フローの開始を待っている間) に使うと、SRT の案内は出さずに、最初の案内を RTMP で出し、SRT の枠を空ける (bot が開始したフローは止める。開始の途中なら、止められるまでやり直す)。RTMP の枠が使えなければ、切り替えずに SRT のまま進める |
 | `/techcheck cancel <配信者>` | 運営 | 中止して枠を空ける (記録は「中断」) |
 | `/techcheck review <配信者> <OK\|NG> [メモ]` | 運営 (後日) | 録画を聞いた結果をシートの音声の欄に書く (その配信者の最後のテストの行) |
 
