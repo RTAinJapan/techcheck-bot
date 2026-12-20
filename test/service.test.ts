@@ -439,14 +439,99 @@ describe("denpachan の受信の設定を bot が入れる (denpachan.configure)
 });
 
 describe("届いた配信の形を、期待する出力と比べる", () => {
-    it("解像度や fps が期待 (既定は 1536x864 / 60 fps) と違えば伝える。合っていれば何も言わない", async () => {
+    it("解像度が期待 (既定は 1536x864) と違えば伝える。合っていれば何も言わない", async () => {
         const ok = makeWorld();
         const a = await startAndStream(ok);
         assert.equal(ok.chat.texts(a.thread).some((x) => x.includes("案内と違います")), false);
         const w = makeWorld();
-        w.flow.meta = { width: 1920, height: 1080, fps: 30, codec: "h264", hasAudio: true };
+        w.flow.meta = { width: 1920, height: 1080, fps: 60, codec: "h264", hasAudio: true };
         const b = await startAndStream(w);
-        assert.ok(w.chat.texts(b.thread).some((x) => x.includes("配信の形が案内と違います (1920x1080, 30 fps)。OBS の出力を 1536x864 / 60 fps にしてください")));
+        assert.ok(w.chat.texts(b.thread).some((x) => x.includes("配信の形が案内と違います (1920x1080)。OBS の出力を 1536x864 にしてください")));
+    });
+
+    it("fps は比べない (ゲームによっては元から 60 fps が無い)", async () => {
+        const w = makeWorld();
+        w.flow.meta = { width: 1536, height: 864, fps: 30, codec: "h264", hasAudio: true };
+        const { thread } = await startAndStream(w);
+        assert.equal(w.chat.texts(thread).some((x) => x.includes("案内と違います")), false);
+    });
+});
+
+describe("映像の判定の fps の基準は、配信者が送っている fps", () => {
+    async function stream(w: World, fps: number) {
+        await w.service.start(U1, "C-test", undefined, "ja");
+        await w.flush();
+        const thread = w.chat.threads[0]!.id;
+        w.flow.sampleAt = (t) => goodSample(t);
+        await w.run(140, () => w.rx.live(7, { fps }));
+        return thread;
+    }
+
+    it("30 fps で送っていて、30 fps で届いていれば OK", async () => {
+        const w = makeWorld();
+        w.flow.meta = { width: 1536, height: 864, fps: 30, codec: "h264", hasAudio: true };
+        const thread = await stream(w, 30);
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("映像は問題なく届いています")));
+        assert.ok(!w.chat.opsLog.some((l) => l.includes("fps は判定していません")));
+    });
+
+    it("60 fps で送っているのに 30 fps しか届かなければ、送出側の問題として SRT の上限を試す", async () => {
+        const w = makeWorld();
+        const thread = await stream(w, 30);
+        assert.ok(!w.chat.texts(thread).some((x) => x.includes("映像は問題なく届いています")));
+        assert.ok(w.chat.opsLog.some((l) => l.includes("SRT の上限を試します") && l.includes("デコードが安定しない")), w.chat.opsLog.join("\n"));
+    });
+
+    it("送っている fps が分からなければ fps では判定せず、運営にそう伝える", async () => {
+        const w = makeWorld();
+        w.flow.meta = undefined;
+        const thread = await stream(w, 30);
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("映像は問題なく届いています")));
+        assert.ok(w.chat.opsLog.some((l) => l.includes("映像 OK") && l.includes("fps は判定していません")));
+    });
+
+    it("送っている fps は、計測の判定のときに読み直す (繋ぎ直して OBS の設定を変えたかもしれない)", async () => {
+        const w = makeWorld();
+        w.flow.meta = { width: 1536, height: 864, fps: 60, codec: "h264", hasAudio: true };
+        await w.service.start(U1, "C-test", undefined, "ja");
+        await w.flush();
+        const thread = w.chat.threads[0]!.id;
+        w.flow.sampleAt = (t) => goodSample(t);
+        await w.run(3, () => w.rx.live(7, { fps: 30 }));
+        // 計測の判定の前に、OBS を 30 fps にして送り直した
+        w.flow.meta = { width: 1536, height: 864, fps: 30, codec: "h264", hasAudio: true };
+        await w.run(140, () => w.rx.live(7, { fps: 30 }));
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("映像は問題なく届いています")), w.chat.opsLog.join("\n"));
+    });
+
+    function rtmpWorld(meta: number | undefined) {
+        const w = makeWorld("latency: { maxRaises: 0, maxUs: 100000 }\n");
+        w.flow.meta = meta === undefined ? undefined : { width: 1536, height: 864, fps: meta, codec: "h264", hasAudio: true };
+        return w;
+    }
+    async function viaRtmp(w: World, fps: number) {
+        await w.service.start(U1, "C-test", undefined, "ja");
+        await w.flush();
+        const thread = w.chat.threads[0]!.id;
+        const t0 = Math.floor(w.clock.t / 1000);
+        w.flow.sampleAt = (t) => ({ ...goodSample(t), notRecovered: t >= t0 ? 2 : 0 });
+        await w.run(80, () => w.rx.live(7, { fps }));
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("RTMP で試します")));
+        await press(w, thread, "set");
+        await w.run(70, () => w.rx.live(8, { fps }));
+        return thread;
+    }
+
+    it("RTMP でも、SRT のときに読んだ fps (30) を基準にする", async () => {
+        const w = rtmpWorld(30);
+        const thread = await viaRtmp(w, 30);
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("RTMP で映像は問題なく届いています")), w.chat.opsLog.join("\n"));
+    });
+
+    it("RTMP で、SRT のときに読んだ fps (60) に届かなければ NG", async () => {
+        const w = rtmpWorld(60);
+        await viaRtmp(w, 30);
+        assert.ok(w.chat.opsLog.some((l) => l.includes("RTMP でも安定しません")), w.chat.opsLog.join("\n"));
     });
 });
 

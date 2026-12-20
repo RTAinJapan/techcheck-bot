@@ -107,7 +107,10 @@ export interface Session {
     webcam?: WebcamState;
     /** 「静かにする」手順で、ゲームの音を完全には消せないと申告した (その手順は判定せず、測った大きさをあとの手順の基準にする) */
     cannotMute?: boolean;
+    /** 配信者が送っている fps (MediaConnect のメタデータ)。映像の判定で、受信した fps と比べる基準。分からなければ fps では判定しない */
     streamFps?: number;
+    /** streamFps を読んだ計測 (measureFromSec)。計測のたびに 1 回読み直す */
+    streamFpsFrom?: number;
     checkIndex: number;
     checkState: "prompt" | "running" | "result";
     checkStartedAt?: number;

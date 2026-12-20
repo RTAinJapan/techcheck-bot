@@ -1150,10 +1150,10 @@ export class TechcheckService {
                 const e = this.cfg.guide.expected;
                 const diffs: string[] = [];
                 if (md.width && md.height && (md.width !== e.width || md.height !== e.height)) diffs.push(`${md.width}x${md.height}`);
-                if (md.fps && Math.abs(md.fps - e.fps) > 1) diffs.push(`${md.fps} fps`);
+                // fps は比べない: ゲームによっては元から 60 fps が無く、30 fps で送るのは正しい。fps は判定の基準 (streamFps) に使う
                 if (!md.hasAudio) diffs.push(this.t(s.lang, "metadata.noAudio"));
                 if (diffs.length > 0) {
-                    await this.post(s, { content: this.t(s.lang, "metadata.mismatch", { actual: diffs.join(", "), width: e.width, height: e.height, fps: e.fps }) });
+                    await this.post(s, { content: this.t(s.lang, "metadata.mismatch", { actual: diffs.join(", "), width: e.width, height: e.height }) });
                 }
             }
         }
@@ -1452,6 +1452,11 @@ export class TechcheckService {
         s.lastAdvice = advice;
         this.updateSummary(s, w, advice, ch);
 
+        // 判定の基準の fps は、計測のたびに読み直す (繋ぎ直したときに OBS の設定を変えているかもしれない)
+        if (s.streamFpsFrom !== s.measureFromSec) {
+            s.streamFpsFrom = s.measureFromSec;
+            await this.readStreamFps(s);
+        }
         const jitterBad = w.length > 0 && w.filter((x) => (x.jitterMs ?? 0) > this.cfg.judge.maxJitterMs).length > w.length / 2;
         if (this.senderProblem(s, ch) || jitterBad) {
             await this.maxOrRtmp(s, jitterBad ? "ジッタが大きい" : "デコードが安定しない");
@@ -1470,10 +1475,25 @@ export class TechcheckService {
 
     private senderProblem(s: Session, ch: ReceiverChannel | undefined): boolean {
         if (!ch || !this.d.rx.connected()) return false;
-        const expected = s.streamFps ?? this.cfg.guide.expected.fps;
-        const fpsAvg = avg(s.rx.fps);
         const decodeDelta = (ch.video?.decodeErrors ?? 0) - (s.rx.decodeErrorsBase ?? ch.video?.decodeErrors ?? 0);
-        return (fpsAvg !== undefined && fpsAvg < expected * this.cfg.judge.minFpsRatio) || decodeDelta >= kSenderDecodeErrors;
+        return !this.fpsOk(s) || decodeDelta >= kSenderDecodeErrors;
+    }
+
+    /**
+     * 受信した fps の平均が、配信者が送っている fps (streamFps) の minFpsRatio 以上か。
+     * 基準は配信者が実際に送っている fps で、案内した値 (guide.expected.fps) ではない: ゲームによっては元から 60 fps が無く、30 fps でも正しい。
+     * 送っている fps が分からない (MediaConnect のメタデータが取れない、SRT を通らずに RTMP で始めた) ときは、fps では判定しない
+     */
+    private fpsOk(s: Session): boolean {
+        const fpsAvg = avg(s.rx.fps);
+        return s.streamFps === undefined || fpsAvg === undefined || fpsAvg >= s.streamFps * this.cfg.judge.minFpsRatio;
+    }
+
+    /** MediaConnect のメタデータから、配信者が送っている fps を読む。読めなければ前の値のまま (繋ぎ直しても、ふつう fps は変わらない) */
+    private async readStreamFps(s: Session): Promise<void> {
+        if (s.protocol !== "srt") return;
+        const md = await this.d.flow.metadata(s.srt.flowArn).catch(() => undefined);
+        if (md?.fps) s.streamFps = md.fps;
     }
 
     private async tickConfirming(s: Session, ch: ReceiverChannel | undefined): Promise<void> {
@@ -1485,10 +1505,8 @@ export class TechcheckService {
         if (s.protocol === "srt" && !s.cw.missingWarned && w.length < this.cfg.judge.confirmSec * 0.8 && nowSec - from < this.cfg.judge.confirmSec + 90) return;
         const drops = sum(w.map((x) => x.notRecovered ?? 0));
         const broken = sum(w.map((x) => (x.continuityErrors ?? 0) + (x.tsSyncLoss ?? 0)));
-        const expected = s.streamFps ?? this.cfg.guide.expected.fps;
-        const fpsAvg = avg(s.rx.fps);
         const decodeDelta = ch?.video?.decodeErrors !== undefined && s.rx.decodeErrorsBase !== undefined ? ch.video.decodeErrors - s.rx.decodeErrorsBase : 0;
-        const fpsOk = fpsAvg === undefined || fpsAvg >= expected * this.cfg.judge.minFpsRatio;
+        const fpsOk = this.fpsOk(s);
         if (drops === 0 && broken === 0 && decodeDelta === 0 && fpsOk) {
             await this.confirmed(s);
             return;
@@ -1514,12 +1532,17 @@ export class TechcheckService {
             // 回線に余裕があっても「下げてもよい」とは伝えない: 下げるかどうかを配信者に委ねると、結局どうすればよいのか分からない。
             // 配信者には、決まった値をそのまま使ってもらう。推奨値はシートに残る (運営が見て、必要なら /techcheck latency で案内し直す)
             await this.post(s, { content: this.t(s.lang, "judge.ok", { latencyUs: obsLatency(s.latencyMs) }) });
-            await this.ops(`映像 OK: ${s.displayName} (SRT、latency ${obsLatency(s.latencyMs)} μs)`);
+            await this.ops(`映像 OK: ${s.displayName} (SRT、latency ${obsLatency(s.latencyMs)} μs${this.fpsNote(s)})`);
         } else {
             await this.post(s, { content: this.t(s.lang, "judge.okRtmp") });
-            await this.ops(`映像 OK: ${s.displayName} (RTMP)`);
+            await this.ops(`映像 OK: ${s.displayName} (RTMP${this.fpsNote(s)})`);
         }
         await this.startChecks(s);
+    }
+
+    /** 送っている fps が分からず、fps では判定しなかったときの、運営への一言 */
+    private fpsNote(s: Session): string {
+        return s.streamFps === undefined ? "。送っている fps が分からないので、fps は判定していません" : "";
     }
 
     // ---- latency を上げてもらう ----
@@ -1649,12 +1672,12 @@ export class TechcheckService {
     private async tickMeasuringRtmp(s: Session, ch: ReceiverChannel | undefined): Promise<void> {
         const nowSec = Math.floor(this.now() / 1000);
         if (nowSec - (s.measureFromSec ?? nowSec) < this.cfg.judge.windowSec) return;
-        const expected = this.cfg.guide.expected.fps;
+        // fps の基準は、SRT のときに MediaConnect から読んだ値 (同じ OBS から送っている)。SRT を通らずに RTMP で始めたなら、fps では判定しない
         const fpsAvg = avg(s.rx.fps);
         const decodeDelta = (ch?.video?.decodeErrors ?? 0) - (s.rx.decodeErrorsBase ?? ch?.video?.decodeErrors ?? 0);
         const live = ch?.status === "live";
         s.summary.opsRttMs = ch?.tcp?.rttMs;
-        if (live && (fpsAvg === undefined || fpsAvg >= expected * this.cfg.judge.minFpsRatio) && decodeDelta === 0) {
+        if (live && this.fpsOk(s) && decodeDelta === 0) {
             await this.confirmed(s);
             return;
         }

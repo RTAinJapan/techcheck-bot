@@ -78,7 +78,7 @@ wait:
 
 metadata:
   noAudio: "no audio"
-  mismatch: "Your stream differs from the instructions ({actual}). Please set the OBS output to {width}x{height} / {fps} fps."
+  mismatch: "Your stream differs from the instructions ({actual}). Please set the OBS output to {width}x{height}."
 
 audio:
   silent: "No audio is arriving. Check the audio settings in OBS (game audio source and mute)."

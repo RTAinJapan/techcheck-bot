@@ -83,7 +83,7 @@ wait:
 
 metadata:
   noAudio: "音声がありません"
-  mismatch: "配信の形が案内と違います ({actual})。OBS の出力を {width}x{height} / {fps} fps にしてください。"
+  mismatch: "配信の形が案内と違います ({actual})。OBS の出力を {width}x{height} にしてください。"
 
 audio:
   silent: |-
