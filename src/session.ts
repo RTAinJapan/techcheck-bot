@@ -7,7 +7,9 @@ import type { Lang } from "./config.js";
 export type Phase =
     | "preparing" // フローの開始、denpachan のチャンネルと録画の開始
     | "waitingStream" // 初回の案内を出して、配信の開始を待つ
-    | "awaitingUsage" // 配信は届いたが、web カメラとマイクを使うかの答えを待つ (答えないと、VDO.ninja を開くかが決まらない)
+    | "awaitingUsage" // 配信は届いたが、質問 (本番で送る fps、web カメラとマイクを使うか) の答えを待つ
+    | "awaitingFps" // SRT で、選択した fps と届いた fps が食い違っている。OBS を直して配信し直すか、選択し直すのを待つ
+    | "awaitingRtmpFps" // RTMP で、受信した fps が選択に合わない。[fpsを回答し直す] [再測定] [完了] を待つ
     | "awaitingWebcam" // VDO.ninja (web カメラかマイク) が届くのを待つ。届いてから計測する (設計書 §5.9)
     | "measuring" // 計測の窓を溜めている
     | "confirming" // 安定の確定
@@ -42,6 +44,20 @@ export interface Pending {
     pressed: boolean;
     reconnectedAt?: number;
     reminded: boolean;
+}
+
+/** 配信者が答えた、本番で送る映像の fps。other は「その他」(数を決めずに、届いた fps を基準にする) */
+export type FpsAnswer = 60 | 30 | "other";
+
+/** 本番で送る fps の答え (スレッドを作った直後に聞く)。MediaConnect のメタデータの fps と突き合わせる */
+export interface FpsState {
+    answer?: FpsAnswer;
+    /** 聞いたメッセージ (答えたら、選んだものを書き足す) */
+    messageId?: string;
+    /** 食い違いを直すのを待つ間に、メタデータを最後に読んだ時刻 */
+    readAt?: number;
+    /** RTMP で fps が合わなかったときのメッセージ ([fpsを回答し直す] [再測定] [完了]) */
+    rtmpMessageId?: string;
 }
 
 /** 本番で使うか (web カメラ、マイク)。maybe は「未定」で、使うものとして確かめる */
@@ -101,13 +117,15 @@ export interface Session {
     stillWarned?: boolean;
     /** 本番で web カメラとマイクを使うかの答え (VDO.ninja を使う設定のときだけ聞く) */
     usage?: UsageState;
+    /** 本番で送る fps の答え */
+    fps?: FpsState;
     /** マイクの声の録音 (VDO.ninja)。skipped は「マイクは使わない」 */
     voice?: { file?: string; audioMs?: number; maxDb?: number; meanDb?: number; clippedPct?: number; skipped?: boolean };
     /** VDO.ninja (web カメラとマイク。設計書 §5.9)。案内したときに作る */
     webcam?: WebcamState;
     /** 「静かにする」手順で、ゲームの音を完全には消せないと申告した (その手順は判定せず、測った大きさをあとの手順の基準にする) */
     cannotMute?: boolean;
-    /** 配信者が送っている fps (MediaConnect のメタデータ)。映像の判定で、受信した fps と比べる基準。分からなければ fps では判定しない */
+    /** 配信者が送っている fps (MediaConnect のメタデータ)。映像の判定で、受信した fps と比べる基準。分からなければ答えた fps を基準にする */
     streamFps?: number;
     /** streamFps を読んだ計測 (measureFromSec)。計測のたびに 1 回読み直す */
     streamFpsFrom?: number;

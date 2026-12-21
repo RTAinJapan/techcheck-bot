@@ -450,9 +450,26 @@ export function makeWorld(extraYaml = "", baseYamlText = baseYaml, existingStore
             clock.t += 5_000;
         },
     });
+    /**
+     * 本番で送る fps の質問に、自動で答える (fps を見ないテストが、答えを待って止まらないように)。
+     * answer を undefined にすると答えない (fps を確かめるテストで、自分で押す)
+     */
+    const autoFps: { answer: string | undefined; pressed: Set<string> } = { answer: "60", pressed: new Set() };
+    const answerFps = async () => {
+        if (autoFps.answer === undefined) return;
+        for (const p of chat.posts) {
+            const b = p.msg.buttons?.find((x) => x.id.endsWith(`:fps-${autoFps.answer}`));
+            if (!b || autoFps.pressed.has(b.id)) continue;
+            autoFps.pressed.add(b.id);
+            const userId = chat.threads.find((t) => t.id === p.threadId)?.userId;
+            if (userId) await service.button(userId, false, b.id);
+        }
+    };
     /** 非同期の準備 (prepare) が進むよう、いくつか待つ */
     const flush = async () => {
         for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+        await answerFps();
+        for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
     };
     /** 1 秒ずつ進めて tick する。each で毎秒の状態を作る */
     const run = async (seconds: number, each?: (t: number) => void) => {
@@ -463,7 +480,7 @@ export function makeWorld(extraYaml = "", baseYamlText = baseYaml, existingStore
             await flush();
         }
     };
-    return { config, clock, flow, rx, still, drive, webcam, chat, sheet, webhook, dns, store, service, logs, flush, run };
+    return { config, clock, flow, rx, still, drive, webcam, chat, sheet, webhook, dns, store, service, logs, flush, run, autoFps };
 }
 
 export type World = ReturnType<typeof makeWorld>;

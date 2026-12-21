@@ -39,6 +39,9 @@ button:
   usageYes: "使う"
   usageMaybe: "未定"
   usageNo: "使わない"
+  fpsAgain: "fpsを回答し直す"
+  remeasure: "再測定"
+  fpsDone: "完了"
 
 prepare:
   preparing: "配信テストの準備をしています。1 分ほどお待ちください。"
@@ -58,6 +61,21 @@ usage:
     yes: "使う"
     maybe: "未定"
     no: "使わない"
+
+# 本番で送る映像の fps (スレッドを作った直後に聞く)。映像の判定の基準にし、OBS が実際に送っている fps と突き合わせる
+fps:
+  ask: |-
+    本番で送る映像の **fps** を教えてください (ゲームが 30 fps なら 30 fps)。
+    分からなければ「その他」を押してください。
+  other: "その他"
+  remind: "{user} 先に、上の質問 (本番で送る fps) に答えてください。答えると次に進みます。"
+  srtMismatch: |-
+    OBS から届いている映像は {actual} fps ですが、本番で送る fps は {answer} fps と選択しています。
+    OBS の出力の fps を {answer} にして、配信し直してください。
+    選択が誤っている場合は、正しい fps を選択し直してください。
+  rtmpLow: "RTMP でも映像が安定しませんでした。受信した映像は平均 {actual} fps で、本番で送る fps は {answer} fps と選択しています。"
+  rtmpHigh: "受信した映像は平均 {actual} fps で、本番で送る fps は {answer} fps と選択しています。"
+  rtmpRemind: "{user} 上のメッセージのボタンを押してください。"
 
 guide:
   first: |-
@@ -81,9 +99,6 @@ wait:
   notYet: "まだ届いていません。届いたらこのスレッドでお知らせします。"
   arrivedWebcam: "配信が届きました。OBS の配信は、そのまま続けてください。"
 
-metadata:
-  noAudio: "音声がありません"
-  mismatch: "配信の形が案内と違います ({actual})。OBS の出力を {width}x{height} にしてください。"
 
 audio:
   silent: |-

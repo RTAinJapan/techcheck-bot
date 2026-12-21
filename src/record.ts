@@ -44,6 +44,7 @@ export const sheetColumns = [
     "web カメラ",
     "web カメラの録画",
     "web カメラとマイクの申告",
+    "fps の申告",
     // 列を足すときは、後ろに足す (途中に足すと、すでに書いてあるシートの列がずれる。bot は、足りない後ろの見出しだけを書き足す)。
     // 順を変えるときは、使っているシートの列も同じ順に並べ替える
 ] as const;
@@ -140,6 +141,18 @@ export function describeUsage(s: Session): string {
     return [item("カメラ", u.camera, s.webcam?.skipped === true), item("マイク", u.mic, s.voice?.skipped === true)].join(" / ");
 }
 
+/**
+ * 本番で送る fps の選択。SRT で、届いた fps (MediaConnect のメタデータ) と食い違ったまま終わったら、その値も: `60 (届いたのは 30 fps)` の形。
+ * RTMP に移ったあとはメタデータが無い (SRT のときの値は古い) ので、選択だけ
+ */
+export function describeFps(s: Session): string {
+    const a = s.fps?.answer;
+    if (a === undefined) return s.fps ? "答えていない" : "";
+    const answer = a === "other" ? "その他" : String(a);
+    const actual = s.streamFps;
+    return s.protocol === "srt" && typeof a === "number" && actual !== undefined && Math.abs(actual - a) > 1 ? `${answer} (届いたのは ${actual} fps)` : answer;
+}
+
 /** マイクの声の録音 (VDO.ninja) の欄: ファイルと、声の長さ・音量。あとで運営が聞くための手がかり */
 export function describeVoice(s: Session): string {
     const v = s.voice;
@@ -209,6 +222,7 @@ export function buildRow(s: Session, checks: CheckStep[], result: "done" | "abor
         "web カメラ": describeWebcam(s),
         "web カメラの録画": (s.webcam?.files ?? []).join(" / "),
         "web カメラとマイクの申告": describeUsage(s),
+        "fps の申告": describeFps(s),
     };
     return sheetColumns.map((c) => row[c]);
 }

@@ -39,6 +39,9 @@ button:
   usageYes: "Yes"
   usageMaybe: "Not sure yet"
   usageNo: "No"
+  fpsAgain: "Choose fps again"
+  remeasure: "Measure again"
+  fpsDone: "Done"
 
 prepare:
   preparing: "Preparing your stream test. This takes about a minute."
@@ -56,6 +59,20 @@ usage:
     yes: "Yes"
     maybe: "Not sure yet"
     no: "No"
+
+fps:
+  ask: |-
+    Please tell us the **frame rate** you will send at the event (if the game runs at 30 fps, choose 30 fps).
+    If you are not sure, press "Other".
+  other: "Other"
+  remind: "{user} Please answer the question above first (the frame rate you will send). We continue once you answer."
+  srtMismatch: |-
+    The video arriving from OBS is {actual} fps, but you selected {answer} fps as the frame rate you will send.
+    Please set the OBS output frame rate to {answer} and restart your stream.
+    If your selection is wrong, select the correct frame rate again.
+  rtmpLow: "Your video was not stable over RTMP either. The video we received averaged {actual} fps, and you selected {answer} fps as the frame rate you will send."
+  rtmpHigh: "The video we received averaged {actual} fps, and you selected {answer} fps as the frame rate you will send."
+  rtmpRemind: "{user} Please press one of the buttons on the message above."
 
 guide:
   first: |-
@@ -76,9 +93,6 @@ wait:
   notYet: "Nothing has arrived yet. We will tell you in this thread when it does."
   arrivedWebcam: "Your stream has arrived. Keep streaming in OBS."
 
-metadata:
-  noAudio: "no audio"
-  mismatch: "Your stream differs from the instructions ({actual}). Please set the OBS output to {width}x{height}."
 
 audio:
   silent: "No audio is arriving. Check the audio settings in OBS (game audio source and mute)."
