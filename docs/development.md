@@ -32,14 +32,16 @@ CI (`.github/workflows/ci.yml`) でも、型の確認・試験・ビルドと、
 ## Release を作る
 
 1. `package.json` の `version` を上げて、main にマージする。
-2. main で、その版のタグを付けて push する。
+2. GitHub の Actions の画面で `release` を選び、「Run workflow」でブランチを main にして、版 (例: `0.2.0`) を入れて動かす。main の最新のコミットに、タグ `v0.2.0` が付く。
+
+   タグを自分で付けて push しても、同じように動く。
 
    ```sh
    git tag v0.2.0
    git push origin v0.2.0
    ```
 
-3. `.github/workflows/release.yml` が、試験のあとに資材を作り、Release に `techcheck-bot-v0.2.0.zip` を置く。タグと `package.json` の版が違えば、作らずに失敗する。
+3. `.github/workflows/release.yml` が、試験のあとに資材を作り、Release に `techcheck-bot-v0.2.0.zip` を置く。指定した版 (タグ) と `package.json` の版が違えば、作らずに失敗する。画面から動かしたときは、同じタグがもうあっても失敗する。`0.2.0-rc.1` のような版は Pre-release になる。
 
 手元で資材を作るときは `npm run bundle`。`release/techcheck-bot/` にできる。
 

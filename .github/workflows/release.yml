@@ -1,13 +1,27 @@
-# v で始まるタグを push したら、Release の資材 (techcheck-bot-<タグ>.zip) を作って GitHub の Release に置く。
+# Release の資材 (techcheck-bot-<タグ>.zip) を作って GitHub の Release に置く。次のどちらかで動く。
+# - Actions の画面の「Run workflow」で版 (例: 0.2.0) を入れる → 選んだブランチの最新のコミットに、タグ v0.2.0 を付けて Release を作る
+# - v で始まるタグを push する
+# どちらも、package.json の版とそろっていなければ、作らずに失敗する。
 # 手順は docs/development.md の「Release を作る」
 name: release
 
 on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release にする版 (package.json の version と同じもの。例: 0.2.0)"
+        required: true
+        type: string
   push:
     tags: ["v*"]
 
 permissions:
   contents: write
+
+# Release を同時に 2 つ作らない
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -19,20 +33,58 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: タグと package.json の版がそろっているか
+      - name: 版を決めて確かめる
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          version="v$(node -p 'require("./package.json").version')"
-          if [ "$version" != "$GITHUB_REF_NAME" ]; then
-            echo "タグ $GITHUB_REF_NAME と package.json の版 $version が違います"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            raw="$INPUT_VERSION"
+          else
+            raw="$GITHUB_REF_NAME"
+          fi
+          # 頭の v は、あってもなくてもよい
+          version="${raw#v}"
+          tag="v$version"
+          semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+          if ! [[ "$version" =~ $semver ]]; then
+            echo "::error::'$raw' は版の形 (例: 0.2.0、0.2.0-rc.1) ではありません"
             exit 1
           fi
+          pkg="$(node -p 'require("./package.json").version')"
+          if [ "$version" != "$pkg" ]; then
+            echo "::error::指定した版 $version と package.json の版 $pkg が違います"
+            exit 1
+          fi
+          # 画面から動かしたときは、タグをこれから作る。すでにあるタグには重ねない
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] &&
+            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" > /dev/null 2>&1; then
+            echo "::error::タグ $tag はもうあります"
+            exit 1
+          fi
+          # 0.2.0-rc.1 のような版は Pre-release にする
+          prerelease=false
+          if [[ "$version" == *-* ]]; then
+            prerelease=true
+          fi
+          {
+            echo "tag=$tag"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
       - run: npm run bundle
       - name: zip にする
-        run: cd release && zip -qr "../techcheck-bot-$GITHUB_REF_NAME.zip" techcheck-bot
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: cd release && zip -qr "../techcheck-bot-$TAG.zip" techcheck-bot
       - name: Release を作る
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" "techcheck-bot-$GITHUB_REF_NAME.zip" --title "$GITHUB_REF_NAME" --generate-notes
+          TAG: ${{ steps.version.outputs.tag }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          # タグが無ければ (画面から動かしたとき)、この workflow を動かしたコミットに付く
+          gh release create "$TAG" "techcheck-bot-$TAG.zip" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --prerelease="$PRERELEASE"
