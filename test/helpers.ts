@@ -429,6 +429,13 @@ export function makeWorld(extraYaml = "", baseYamlText = baseYaml, existingStore
     const dns = new FakeDns();
     const store = existingStore ?? new MemoryStore();
     const logs: string[] = [];
+    /** 準備の中で待つ (フローが ACTIVE になるのを待つ間など)。既定は時計を 5 秒進めるだけ。setSleep で差し替える */
+    let sleepFn: () => Promise<void> = async () => {
+        clock.t += 5_000;
+    };
+    const setSleep = (f: () => Promise<void>) => {
+        sleepFn = f;
+    };
     const service = new TechcheckService({
         config,
         i18n: i18n ?? I18n.load(messagesDir),
@@ -446,9 +453,7 @@ export function makeWorld(extraYaml = "", baseYamlText = baseYaml, existingStore
         webhook,
         clock,
         log: (m) => logs.push(m),
-        sleep: async () => {
-            clock.t += 5_000;
-        },
+        sleep: () => sleepFn(),
     });
     /**
      * 本番で送る fps の質問に、自動で答える (fps を見ないテストが、答えを待って止まらないように)。
@@ -480,7 +485,7 @@ export function makeWorld(extraYaml = "", baseYamlText = baseYaml, existingStore
             await flush();
         }
     };
-    return { config, clock, flow, rx, still, drive, webcam, chat, sheet, webhook, dns, store, service, logs, flush, run, autoFps };
+    return { config, clock, flow, rx, still, drive, webcam, chat, sheet, webhook, dns, store, service, logs, flush, run, setSleep, autoFps };
 }
 
 export type World = ReturnType<typeof makeWorld>;
