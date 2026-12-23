@@ -560,6 +560,62 @@ describe("本番で送る fps", () => {
         assert.equal(b.sheet.rows[0]![kFps], "その他");
     });
 
+    /**
+     * 準備の間に運営が RTMP に切り替え、SRT を通らずに RTMP で始める (SRT のメタデータは読まない)。
+     * fps の答えを決めて (undefined なら答えない)、RTMP で届いてから seconds 秒進める
+     */
+    async function startRtmp(w: World, answer: string | undefined, fps: number, seconds: number) {
+        w.autoFps.answer = answer;
+        const activate = holdFlow(w);
+        await w.service.start(U1, "C-test", undefined, "ja");
+        await w.flush();
+        const thread = w.chat.threads[0]!.id;
+        await w.service.forceRtmp("U1");
+        activate();
+        await w.flush();
+        await press(w, thread, "set");
+        await w.run(seconds, () => w.rx.live(8, { fps }));
+        assert.ok(!w.chat.texts(thread).some((x) => x.includes("srt://")), "SRT を通っていない");
+        return thread;
+    }
+
+    it("RTMP で始めた: 答えるまで計測に進まず、選択した fps (30) を基準にする", async () => {
+        const w = makeWorld();
+        const thread = await startRtmp(w, undefined, 30, 70);
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("RTMP で届きました")));
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("先に、上の質問 (本番で送る fps) に答えてください")));
+        assert.ok(!rtmpOk(w, thread));
+        await press(w, thread, "fps-30");
+        await w.run(70, () => w.rx.live(8, { fps: 30 }));
+        assert.ok(rtmpOk(w, thread), w.chat.texts(thread).join("\n---\n"));
+        assert.ok(!w.chat.opsLog.some((l) => l.includes("fps は判定していません")));
+        await w.service.cancel("U1");
+        assert.equal(w.sheet.rows[0]![kFps], "30");
+    });
+
+    it("RTMP で始めた: 選択 (60) に足りなければ、平均を見せてボタンを出す", async () => {
+        const w = makeWorld();
+        const thread = await startRtmp(w, "60", 30, 70);
+        const msg = w.chat.lastPost(thread)!;
+        assert.equal(msg.content, "RTMP でも映像が安定しませんでした。受信した映像は平均 30 fps で、本番で送る fps は 60 fps と選択しています。");
+        assert.deepEqual(msg.buttons!.map((b) => b.label), ["fpsを回答し直す", "再測定", "完了"]);
+    });
+
+    it("RTMP で始めた: 選択 (30) より明らかに多ければ、平均を見せてボタンを出す", async () => {
+        const w = makeWorld();
+        const thread = await startRtmp(w, "30", 60, 70);
+        const msg = w.chat.lastPost(thread)!;
+        assert.equal(msg.content, "受信した映像は平均 60 fps で、本番で送る fps は 30 fps と選択しています。");
+        assert.deepEqual(msg.buttons!.map((b) => b.label), ["fpsを回答し直す", "再測定", "完了"]);
+    });
+
+    it("RTMP で始めた: 「その他」なら基準が無いので fps では判定せず、運営にそう伝える", async () => {
+        const w = makeWorld();
+        const thread = await startRtmp(w, "other", 30, 70);
+        assert.ok(rtmpOk(w, thread), w.chat.texts(thread).join("\n---\n"));
+        assert.ok(w.chat.opsLog.some((l) => l.includes("映像 OK") && l.includes("RTMP") && l.includes("fps は判定していません")));
+    });
+
     /** SRT で取りこぼして RTMP に案内され、RTMP で届いて 70 秒進める */
     async function viaRtmp(w: World, answer: string, srtFps: number, rtmpFps: number) {
         w.flow.meta = meta(srtFps);
@@ -998,23 +1054,23 @@ describe("latency の調整と RTMP", () => {
     });
 });
 
-describe("準備の間に RTMP に切り替える", () => {
-    /** フローの開始を STARTING のまま止めておく。返す関数を呼ぶと、フローが ACTIVE になり、準備の待ちが進む */
-    function holdFlow(w: World): () => void {
-        let release!: () => void;
-        const gate = new Promise<void>((r) => (release = r));
-        w.flow.start = async () => {
-            w.flow.started++;
-            w.flow.status = "STARTING";
-        };
-        w.setSleep(() => gate);
-        return () => {
-            w.flow.status = "ACTIVE";
-            w.setSleep(async () => undefined);
-            release();
-        };
-    }
+/** フローの開始を STARTING のまま止めておく。返す関数を呼ぶと、フローが ACTIVE になり、準備の待ちが進む */
+function holdFlow(w: World): () => void {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    w.flow.start = async () => {
+        w.flow.started++;
+        w.flow.status = "STARTING";
+    };
+    w.setSleep(() => gate);
+    return () => {
+        w.flow.status = "ACTIVE";
+        w.setSleep(async () => undefined);
+        release();
+    };
+}
 
+describe("準備の間に RTMP に切り替える", () => {
     it("SRT の案内を出さずに RTMP で始め、SRT の枠を空けて、bot が開始したフローを止める", async () => {
         const w = makeWorld();
         const activate = holdFlow(w);
