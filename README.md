@@ -279,7 +279,7 @@ pm2 save
 | `/techcheck shot <user>` | 運営 | 配信の静止画を貼る |
 | `/techcheck latency <user> <us>` | 運営 | 配信者に案内する latency を手で決める。値は μs (OBS の URL に入れる値。180 ms なら 180000) |
 | `/techcheck latency-receiver <channel> <ms>` | 運営 | denpachan の側の latency を変える (denpachan の設定の値なので、これだけは ms) |
-| `/techcheck rtmp <user>` | 運営 | RTMP の案内に切り替える |
+| `/techcheck rtmp <user>` | 運営 | RTMP の案内に切り替える (始めたばかりの準備の間に使えば、SRT の案内を出さずに、最初から RTMP で進める) |
 | `/techcheck cancel <user>` | 運営 | テストを中止して枠を空ける |
 | `/techcheck review <user> <audio> [memo]` | 運営 | 後日、録画を聞いた音声の判定 (OK / NG) をシートに書く |
 
