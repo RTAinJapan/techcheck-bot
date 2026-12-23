@@ -25,8 +25,8 @@ import type {
     WebcamPort,
     WebhookPort,
 } from "./ports.js";
-import { audioVerdictColumn, buildRow, buildWebhookPayload, cellInRow, columnLetter, describeUsage, describeWebcam, driveColumn, formatRecPos, formatTime } from "./record.js";
-import type { FinishedRecord, FlowStop, Phase, QueueOffer, QueueState, Session, SlotState, SrtSlotState, StepRecord, UploadJob, UsageAnswer } from "./session.js";
+import { audioVerdictColumn, buildRow, buildWebhookPayload, cellInRow, columnLetter, describeFps, describeUsage, describeWebcam, driveColumn, formatRecPos, formatTime } from "./record.js";
+import type { FinishedRecord, FlowStop, FpsAnswer, Phase, QueueOffer, QueueState, Session, SlotState, SrtSlotState, StepRecord, UploadJob, UsageAnswer } from "./session.js";
 import type { KeyValueStore } from "./store.js";
 
 export interface Deps {
@@ -78,6 +78,10 @@ const kOpsWarnAfterSec = 60;
 const kAssumePressedMs = 30_000;
 const kReconnectLiveMs = 30_000;
 const kSenderDecodeErrors = 5;
+/** fps が食い違っているときに、メタデータを読み直す間隔 */
+const kFpsReadMs = 5_000;
+/** RTMP で、受信した fps の平均が選択のこれだけ倍を超えたら、選択か OBS の設定が違うとみなす (30 を選んで 60 で届いた) */
+const kRtmpFpsHighRatio = 1.2;
 /** 録画から静止画を取るのに要る、録画の長さ (秒)。これより短いと、まだ絵が書かれていないことがある */
 const kStillMinRecordSec = 3;
 /** 録画の「今」から、どれだけ手前の絵を取るか (秒)。書き込みが追いついている所を読む */
@@ -687,6 +691,7 @@ export class TechcheckService {
         await this.post(s, { content: this.t(lang, "prepare.preparing") });
         // 準備の間に、本番で web カメラとマイクを使うかを聞く (どちらかを使うなら、配信が届いたあとに VDO.ninja を 1 回だけ開いてもらう)
         if (this.vdoAvailable()) await this.askUsage(s);
+        await this.askFps(s);
         await this.ops(`配信テスト開始: ${user.displayName} (フロー ${flowCfg.name} / ch${channel}) ${this.d.chat.threadUrl(threadId)}`);
         // フローの開始は 1 分ほどかかるので、ロックの外で待つ
         void this.prepare(s.id);
@@ -1045,6 +1050,10 @@ export class TechcheckService {
                 return this.tickWaiting(s, rxCh);
             case "awaitingUsage":
                 return this.tickAwaitingUsage(s);
+            case "awaitingFps":
+                return this.tickAwaitingFps(s, rxCh);
+            case "awaitingRtmpFps":
+                return this.tickAwaitingRtmpFps(s);
             case "awaitingWebcam":
                 return this.tickAwaitingWebcam(s);
             case "measuring":
@@ -1190,23 +1199,144 @@ export class TechcheckService {
             s.metadataChecked = true;
             const md = await this.d.flow.metadata(s.srt.flowArn).catch(() => undefined);
             if (md) {
-                s.streamFps = md.fps;
+                if (md.fps) s.streamFps = md.fps;
                 s.summary.codec = md.codec;
                 s.summary.width = md.width;
                 s.summary.height = md.height;
-                const e = this.cfg.guide.expected;
-                const diffs: string[] = [];
-                if (md.width && md.height && (md.width !== e.width || md.height !== e.height)) diffs.push(`${md.width}x${md.height}`);
-                if (md.fps && Math.abs(md.fps - e.fps) > 1) diffs.push(`${md.fps} fps`);
-                if (!md.hasAudio) diffs.push(this.t(s.lang, "metadata.noAudio"));
-                if (diffs.length > 0) {
-                    await this.post(s, { content: this.t(s.lang, "metadata.mismatch", { actual: diffs.join(", "), width: e.width, height: e.height, fps: e.fps }) });
-                }
             }
         }
-        if (vdo && !this.usageAnswered(s)) return this.waitUsage(s);
+        if (!this.answered(s)) return this.waitUsage(s);
+        if (this.srtFpsMismatch(s)) return this.awaitFpsFix(s);
         if (vdo) return this.askWebcam(s, false);
         this.startMeasuring(s, Math.floor(this.now() / 1000) + kWarmupSec);
+    }
+
+    // ---- 本番で送る fps ----
+
+    /** 本番で送る fps を聞く。映像の判定の基準にし、MediaConnect のメタデータの fps と突き合わせる */
+    private async askFps(s: Session): Promise<void> {
+        s.fps = {};
+        s.fps.messageId = await this.post(s, this.fpsMessage(s));
+    }
+
+    private fpsMessage(s: Session): OutMessage {
+        const answer = s.fps?.answer;
+        const label = (a: FpsAnswer) => (a === "other" ? this.t(s.lang, "fps.other") : `${a} fps`);
+        const content = this.t(s.lang, "fps.ask") + (answer !== undefined ? `\n${this.t(s.lang, "usage.chosen", { answer: label(answer) })}` : "");
+        const buttons: Button[] = ([60, 30, "other"] as const).map((a) => ({ id: `tc:${s.id}:fps-${a}`, label: label(a), style: answer === a ? "primary" : "secondary" }));
+        return { content, buttons };
+    }
+
+    /** fps のボタン。いつでも押し直せる */
+    private async onFps(s: Session, answer: FpsAnswer): Promise<ButtonReply> {
+        if (!s.fps) s.fps = {};
+        s.fps.answer = answer;
+        s.lastActivity = this.now();
+        if (s.fps.messageId) await this.d.chat.editMessage(s.threadId, s.fps.messageId, this.fpsMessage(s)).catch((e) => this.log(`fps の質問を書き換えられませんでした: ${errorText(e)}`));
+        switch (s.phase) {
+            case "awaitingUsage":
+                if (this.answered(s)) await this.afterUsage(s);
+                break;
+            case "awaitingFps":
+                // 選択し直して食い違いが無くなったら、計測に進む。まだ違えば、もう一度伝える
+                if (this.srtFpsMismatch(s)) await this.postFpsMismatch(s);
+                else await this.afterUsage(s);
+                break;
+            case "measuring":
+            case "confirming":
+                if (this.srtFpsMismatch(s)) await this.awaitFpsFix(s);
+                break;
+            case "awaitingRtmpFps":
+                // RTMP で fps が合わなかったあとに選択し直した: 測り直す
+                await this.leaveRtmpFps(s);
+                this.startMeasuring(s, Math.floor(this.now() / 1000) + kWarmupSec);
+                break;
+        }
+        return {};
+    }
+
+    /** 答えた fps (「その他」なら undefined) */
+    private answeredFps(s: Session): number | undefined {
+        const a = s.fps?.answer;
+        return typeof a === "number" ? a : undefined;
+    }
+
+    /**
+     * SRT で、選択した fps と MediaConnect のメタデータの fps (OBS が実際に送っている値) が食い違っているか。
+     * 1 fps までの差は同じとみなす (59.94 と 60)。「その他」やメタデータが読めないときは突き合わせない
+     */
+    private srtFpsMismatch(s: Session): boolean {
+        const answer = this.answeredFps(s);
+        const actual = s.streamFps;
+        return s.protocol === "srt" && answer !== undefined && actual !== undefined && Math.abs(actual - answer) > 1;
+    }
+
+    /** 食い違っているので、直るまで映像の確認に進まない (直さずに判定しても、基準が分からない) */
+    private async awaitFpsFix(s: Session): Promise<void> {
+        await this.postFpsMismatch(s);
+        this.setPhase(s, "awaitingFps");
+    }
+
+    private async postFpsMismatch(s: Session, mention = false): Promise<void> {
+        const text = this.t(s.lang, "fps.srtMismatch", { actual: s.streamFps!, answer: this.answeredFps(s)! });
+        await this.post(s, { content: mention ? `<@${s.userId}> ${text}` : text });
+    }
+
+    /**
+     * fps が直るのを待つ。OBS の出力の fps を直して配信し直したかは、メタデータを 5 秒ごとに読み直して見る
+     * (選択し直したときは onFps で進む)。10 分で催促し、20 分で中断する
+     */
+    private async tickAwaitingFps(s: Session, ch: ReceiverChannel | undefined): Promise<void> {
+        const now = this.now();
+        if ((ch?.status === "live" || !this.d.rx.connected()) && now - (s.fps?.readAt ?? 0) >= kFpsReadMs) {
+            s.fps!.readAt = now;
+            const md = await this.d.flow.metadata(s.srt.flowArn).catch(() => undefined);
+            if (md?.fps) s.streamFps = md.fps;
+            if (!this.srtFpsMismatch(s)) return this.afterUsage(s);
+        }
+        const elapsed = now - s.phaseSince;
+        if (!s.reminded && elapsed > this.timeout(this.cfg.timeouts.raiseRemindMin)) {
+            s.reminded = true;
+            await this.postFpsMismatch(s, true);
+        }
+        if (elapsed > this.timeout(this.cfg.timeouts.stepAbortMin)) await this.finish(s, "aborted", "選択した fps と届いた fps の食い違いが直らないまま時間切れ");
+    }
+
+    // ---- RTMP で fps が合わない ----
+
+    /**
+     * RTMP で、受信した fps の平均が選択した fps に合わない。メッセージに [fpsを回答し直す] [再測定] [完了] を付けて、押されるのを待つ。
+     * low: 足りない (映像が安定しない)。high: 選択より明らかに多い (選択か OBS の設定が違う)
+     */
+    private async askRtmpFps(s: Session, kind: "low" | "high", fpsAvg: number): Promise<void> {
+        const messageId = await this.post(s, {
+            content: this.t(s.lang, kind === "low" ? "fps.rtmpLow" : "fps.rtmpHigh", { actual: round1(fpsAvg)!, answer: this.answeredFps(s)! }),
+            buttons: [this.btn(s, "fps-again", "button.fpsAgain", "primary"), this.btn(s, "remeasure", "button.remeasure", "secondary"), this.btn(s, "fps-done", "button.fpsDone", "secondary")],
+        });
+        s.fps!.rtmpMessageId = messageId;
+        this.setPhase(s, "awaitingRtmpFps");
+    }
+
+    private async leaveRtmpFps(s: Session): Promise<void> {
+        const id = s.fps?.rtmpMessageId;
+        if (id) await this.d.chat.clearButtons(s.threadId, id).catch(() => undefined);
+        if (s.fps) s.fps.rtmpMessageId = undefined;
+    }
+
+    /** 「完了」か時間切れ: 映像は NG のまま、音声のチェックに進む */
+    private async finishRtmpFps(s: Session): Promise<void> {
+        await this.leaveRtmpFps(s);
+        s.videoVerdict = "NG";
+        await this.startChecks(s);
+    }
+
+    private async tickAwaitingRtmpFps(s: Session): Promise<void> {
+        const elapsed = this.now() - s.phaseSince;
+        if (!s.reminded && elapsed > this.timeout(this.cfg.timeouts.raiseRemindMin)) {
+            s.reminded = true;
+            await this.post(s, { content: this.t(s.lang, "fps.rtmpRemind", { user: `<@${s.userId}>` }) });
+        }
+        if (elapsed > this.timeout(this.cfg.timeouts.stepAbortMin)) await this.finishRtmpFps(s);
     }
 
     // ---- 本番で web カメラとマイクを使うか (設計書 §5.9) ----
@@ -1214,6 +1344,11 @@ export class TechcheckService {
     /** VDO.ninja を使う設定か (vdoninja.links がある) */
     private vdoAvailable(): boolean {
         return this.d.webcam !== undefined;
+    }
+
+    /** 配信が届いたあと、先に進むのに要る質問 (fps、web カメラとマイク) にすべて答えたか */
+    private answered(s: Session): boolean {
+        return s.fps?.answer !== undefined && this.usageAnswered(s);
     }
 
     /** web カメラとマイクの両方に答えたか (VDO.ninja を使わない設定なら、聞かないので答えたものとする) */
@@ -1262,23 +1397,29 @@ export class TechcheckService {
 
     /** 配信は届いたが、まだ答えていない。答えるまで待つ (答えで、VDO.ninja を開くかが決まる) */
     private async waitUsage(s: Session): Promise<void> {
-        await this.post(s, { content: this.t(s.lang, "usage.remind", { user: `<@${s.userId}>` }) });
+        await this.post(s, { content: this.remindText(s) });
         this.setPhase(s, "awaitingUsage");
     }
 
     private async tickAwaitingUsage(s: Session): Promise<void> {
-        if (this.usageAnswered(s)) return this.afterUsage(s);
+        if (this.answered(s)) return this.afterUsage(s);
         const elapsed = this.now() - s.phaseSince;
         if (!s.reminded && elapsed > this.timeout(this.cfg.timeouts.raiseRemindMin)) {
             s.reminded = true;
-            await this.post(s, { content: this.t(s.lang, "usage.remind", { user: `<@${s.userId}>` }) });
+            await this.post(s, { content: this.remindText(s) });
         }
-        if (elapsed > this.timeout(this.cfg.timeouts.stepAbortMin)) await this.finish(s, "aborted", "web カメラとマイクを使うかに答えないまま時間切れ");
+        if (elapsed > this.timeout(this.cfg.timeouts.stepAbortMin)) await this.finish(s, "aborted", "質問 (fps、web カメラとマイク) に答えないまま時間切れ");
     }
 
-    /** 答えがそろったら: VDO.ninja を使うなら案内し、使わないなら計測へ */
+    /** 答えていない質問に答えてもらう催促 (fps が先。fps に答えていれば、web カメラとマイク) */
+    private remindText(s: Session): string {
+        return this.t(s.lang, s.fps?.answer === undefined ? "fps.remind" : "usage.remind", { user: `<@${s.userId}>` });
+    }
+
+    /** 答えがそろったら (fps の食い違いが直ったときも): fps が食い違っていれば直してもらい、VDO.ninja を使うなら案内し、そうでなければ計測へ */
     private async afterUsage(s: Session): Promise<void> {
-        if (this.vdoWanted(s)) return this.askWebcam(s, false);
+        if (this.srtFpsMismatch(s)) return this.awaitFpsFix(s);
+        if (this.vdoWanted(s) && !s.webcam) return this.askWebcam(s, false);
         this.startMeasuring(s, Math.floor(this.now() / 1000) + kWarmupSec);
     }
 
@@ -1289,7 +1430,7 @@ export class TechcheckService {
         s.lastActivity = this.now();
         await this.refreshUsageMessages(s);
         // 配信が届いて答えを待っていたなら、そろった時点で進む
-        if (s.phase === "awaitingUsage" && this.usageAnswered(s)) await this.afterUsage(s);
+        if (s.phase === "awaitingUsage" && this.answered(s)) await this.afterUsage(s);
         return {};
     }
 
@@ -1499,6 +1640,12 @@ export class TechcheckService {
         s.lastAdvice = advice;
         this.updateSummary(s, w, advice, ch);
 
+        // 判定の基準の fps は、計測のたびに読み直す (繋ぎ直したときに OBS の設定を変えているかもしれない)
+        if (s.streamFpsFrom !== s.measureFromSec) {
+            s.streamFpsFrom = s.measureFromSec;
+            await this.readStreamFps(s);
+            if (this.srtFpsMismatch(s)) return this.awaitFpsFix(s);
+        }
         const jitterBad = w.length > 0 && w.filter((x) => (x.jitterMs ?? 0) > this.cfg.judge.maxJitterMs).length > w.length / 2;
         if (this.senderProblem(s, ch) || jitterBad) {
             await this.maxOrRtmp(s, jitterBad ? "ジッタが大きい" : "デコードが安定しない");
@@ -1517,10 +1664,33 @@ export class TechcheckService {
 
     private senderProblem(s: Session, ch: ReceiverChannel | undefined): boolean {
         if (!ch || !this.d.rx.connected()) return false;
-        const expected = s.streamFps ?? this.cfg.guide.expected.fps;
-        const fpsAvg = avg(s.rx.fps);
         const decodeDelta = (ch.video?.decodeErrors ?? 0) - (s.rx.decodeErrorsBase ?? ch.video?.decodeErrors ?? 0);
-        return (fpsAvg !== undefined && fpsAvg < expected * this.cfg.judge.minFpsRatio) || decodeDelta >= kSenderDecodeErrors;
+        return !this.fpsOk(s) || decodeDelta >= kSenderDecodeErrors;
+    }
+
+    /**
+     * 受信した fps の平均が、基準の fps (fpsBase) の minFpsRatio 以上か。基準が無ければ fps では判定しない
+     */
+    private fpsOk(s: Session): boolean {
+        const base = this.fpsBase(s);
+        const fpsAvg = avg(s.rx.fps);
+        return base === undefined || fpsAvg === undefined || fpsAvg >= base * this.cfg.judge.minFpsRatio;
+    }
+
+    /**
+     * 映像の判定の基準の fps。案内した値 (guide.expected.fps) ではない: ゲームによっては元から 60 fps が無く、30 fps でも正しい。
+     * SRT: OBS が実際に送っている fps (MediaConnect のメタデータ。選択と食い違えば、直るまで判定しない)。読めなければ選択した fps。
+     * RTMP: 選択した fps (メタデータが無い)。「その他」なら SRT のときに読んだ fps。どちらも無ければ基準なし (fps では判定しない)
+     */
+    private fpsBase(s: Session): number | undefined {
+        return s.protocol === "rtmp" ? (this.answeredFps(s) ?? s.streamFps) : (s.streamFps ?? this.answeredFps(s));
+    }
+
+    /** MediaConnect のメタデータから、配信者が送っている fps を読む。読めなければ前の値のまま (繋ぎ直しても、ふつう fps は変わらない) */
+    private async readStreamFps(s: Session): Promise<void> {
+        if (s.protocol !== "srt") return;
+        const md = await this.d.flow.metadata(s.srt.flowArn).catch(() => undefined);
+        if (md?.fps) s.streamFps = md.fps;
     }
 
     private async tickConfirming(s: Session, ch: ReceiverChannel | undefined): Promise<void> {
@@ -1532,10 +1702,8 @@ export class TechcheckService {
         if (s.protocol === "srt" && !s.cw.missingWarned && w.length < this.cfg.judge.confirmSec * 0.8 && nowSec - from < this.cfg.judge.confirmSec + 90) return;
         const drops = sum(w.map((x) => x.notRecovered ?? 0));
         const broken = sum(w.map((x) => (x.continuityErrors ?? 0) + (x.tsSyncLoss ?? 0)));
-        const expected = s.streamFps ?? this.cfg.guide.expected.fps;
-        const fpsAvg = avg(s.rx.fps);
         const decodeDelta = ch?.video?.decodeErrors !== undefined && s.rx.decodeErrorsBase !== undefined ? ch.video.decodeErrors - s.rx.decodeErrorsBase : 0;
-        const fpsOk = fpsAvg === undefined || fpsAvg >= expected * this.cfg.judge.minFpsRatio;
+        const fpsOk = this.fpsOk(s);
         if (drops === 0 && broken === 0 && decodeDelta === 0 && fpsOk) {
             await this.confirmed(s);
             return;
@@ -1561,12 +1729,17 @@ export class TechcheckService {
             // 回線に余裕があっても「下げてもよい」とは伝えない: 下げるかどうかを配信者に委ねると、結局どうすればよいのか分からない。
             // 配信者には、決まった値をそのまま使ってもらう。推奨値はシートに残る (運営が見て、必要なら /techcheck latency で案内し直す)
             await this.post(s, { content: this.t(s.lang, "judge.ok", { latencyUs: obsLatency(s.latencyMs) }) });
-            await this.ops(`映像 OK: ${s.displayName} (SRT、latency ${obsLatency(s.latencyMs)} μs)`);
+            await this.ops(`映像 OK: ${s.displayName} (SRT、latency ${obsLatency(s.latencyMs)} μs${this.fpsNote(s)})`);
         } else {
             await this.post(s, { content: this.t(s.lang, "judge.okRtmp") });
-            await this.ops(`映像 OK: ${s.displayName} (RTMP)`);
+            await this.ops(`映像 OK: ${s.displayName} (RTMP${this.fpsNote(s)})`);
         }
         await this.startChecks(s);
+    }
+
+    /** 送っている fps が分からず、fps では判定しなかったときの、運営への一言 */
+    private fpsNote(s: Session): string {
+        return this.fpsBase(s) === undefined ? "。送っている fps が分からないので、fps は判定していません" : "";
     }
 
     // ---- latency を上げてもらう ----
@@ -1716,17 +1889,23 @@ export class TechcheckService {
     private async tickMeasuringRtmp(s: Session, ch: ReceiverChannel | undefined): Promise<void> {
         const nowSec = Math.floor(this.now() / 1000);
         if (nowSec - (s.measureFromSec ?? nowSec) < this.cfg.judge.windowSec) return;
-        const expected = this.cfg.guide.expected.fps;
+        // fps の基準は、選択した fps (fpsBase)。RTMP にはメタデータが無いので、受信した fps の平均と選択を突き合わせる
         const fpsAvg = avg(s.rx.fps);
         const decodeDelta = (ch?.video?.decodeErrors ?? 0) - (s.rx.decodeErrorsBase ?? ch?.video?.decodeErrors ?? 0);
         const live = ch?.status === "live";
         s.summary.opsRttMs = ch?.tcp?.rttMs;
-        if (live && (fpsAvg === undefined || fpsAvg >= expected * this.cfg.judge.minFpsRatio) && decodeDelta === 0) {
+        const answer = this.answeredFps(s);
+        // 選択より明らかに多い (30 を選んで 60 で届いた): 選択か OBS の設定が違う
+        if (live && answer !== undefined && fpsAvg !== undefined && fpsAvg > answer * kRtmpFpsHighRatio) return this.askRtmpFps(s, "high", fpsAvg);
+        if (live && this.fpsOk(s) && decodeDelta === 0) {
             await this.confirmed(s);
             return;
         }
         s.videoVerdict = "NG";
-        await this.ops(`RTMP でも安定しません: ${s.displayName} (fps ${round1(fpsAvg) ?? "?"}、デコードエラー +${decodeDelta})。連絡してください ${this.d.chat.threadUrl(s.threadId)}`);
+        const fpsText = `fps ${round1(fpsAvg) ?? "?"}${answer !== undefined ? ` (選択 ${answer})` : ""}`;
+        await this.ops(`RTMP でも安定しません: ${s.displayName} (${fpsText}、デコードエラー +${decodeDelta})。連絡してください ${this.d.chat.threadUrl(s.threadId)}`);
+        // fps が選択に足りないなら、平均を見せて、選択し直すか測り直してもらう
+        if (live && answer !== undefined && fpsAvg !== undefined && !this.fpsOk(s)) return this.askRtmpFps(s, "low", fpsAvg);
         await this.post(s, { content: this.t(s.lang, "rtmp.unstable") });
         await this.startChecks(s);
     }
@@ -1973,6 +2152,25 @@ export class TechcheckService {
         // 本番で web カメラとマイクを使うか (usage-camera-yes など)
         const usage = /^usage-(camera|mic)-(yes|maybe|no)$/.exec(action);
         if (usage) return this.onUsage(s, usage[1] as "camera" | "mic", usage[2] as UsageAnswer);
+        // 本番で送る fps (fps-60 など)
+        const fps = /^fps-(60|30|other)$/.exec(action);
+        if (fps) return this.onFps(s, fps[1] === "other" ? "other" : (Number(fps[1]) as FpsAnswer));
+        // RTMP で fps が合わなかったときのボタン
+        if (action === "fps-again" || action === "remeasure" || action === "fps-done") {
+            if (s.phase !== "awaitingRtmpFps") return { ephemeral: this.t(s.lang, "button.ack") };
+            if (action === "fps-again") {
+                // 最初の質問は上に流れているので、ここにもう一度出す (答えたら onFps で測り直す)
+                s.fps!.messageId = await this.post(s, this.fpsMessage(s));
+                return {};
+            }
+            if (action === "remeasure") {
+                await this.leaveRtmpFps(s);
+                this.startMeasuring(s, Math.floor(this.now() / 1000) + kWarmupSec);
+                return {};
+            }
+            await this.finishRtmpFps(s);
+            return {};
+        }
         switch (action) {
             case "started": {
                 const ch = this.activeChannel(s);
@@ -2335,6 +2533,7 @@ export class TechcheckService {
         const step = this.currentStep(s);
         return [
             `${s.displayName}: ${s.phase}${s.phase === "checks" && step ? ` (${step.id})` : ""} / ${s.protocol.toUpperCase()} / latency ${obsLatency(s.latencyMs)} μs / 上げた回数 ${s.raises}`,
+            ...(s.fps ? [`fps: ${describeFps(s)}`] : []),
             ...(s.usage ? [`使うもの: ${describeUsage(s)}`] : []),
             ...(s.webcam ? [`web カメラ: ${describeWebcam(s)}`] : []),
             a ? `推奨 ${a.recommendMs ? `${obsLatency(a.recommendMs)} μs` : "計測中"} / RTT 最大 ${a.rttMs} ms / ロス ${a.lossPct}% / 回復できなかった ${a.drops} / 判定 ${a.verdict}` : "計測前",

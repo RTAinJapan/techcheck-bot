@@ -438,15 +438,256 @@ describe("denpachan の受信の設定を bot が入れる (denpachan.configure)
     });
 });
 
-describe("届いた配信の形を、期待する出力と比べる", () => {
-    it("解像度や fps が期待 (既定は 1536x864 / 60 fps) と違えば伝える。合っていれば何も言わない", async () => {
-        const ok = makeWorld();
-        const a = await startAndStream(ok);
-        assert.equal(ok.chat.texts(a.thread).some((x) => x.includes("案内と違います")), false);
+describe("届いた配信の形", () => {
+    it("解像度や音声の有無が案内と違っても、配信の形の案内は出さない", async () => {
         const w = makeWorld();
-        w.flow.meta = { width: 1920, height: 1080, fps: 30, codec: "h264", hasAudio: true };
-        const b = await startAndStream(w);
-        assert.ok(w.chat.texts(b.thread).some((x) => x.includes("配信の形が案内と違います (1920x1080, 30 fps)。OBS の出力を 1536x864 / 60 fps にしてください")));
+        w.flow.meta = { width: 1920, height: 1080, fps: 60, codec: "h264", hasAudio: false };
+        const { thread } = await startAndStream(w);
+        assert.equal(w.chat.texts(thread).some((x) => x.includes("案内と違います")), false);
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("映像は問題なく届いています")));
+    });
+});
+
+describe("本番で送る fps", () => {
+    const meta = (fps: number) => ({ width: 1536, height: 864, fps, codec: "h264", hasAudio: true });
+    const kFps = col("fps の申告");
+
+    /** fps の答えを決めて (undefined なら答えない) 配信を始め、届いてから seconds 秒進める */
+    async function stream(w: World, answer: string | undefined, fps: number, seconds = 140) {
+        w.autoFps.answer = answer;
+        await w.service.start(U1, "C-test", undefined, "ja");
+        await w.flush();
+        const thread = w.chat.threads[0]!.id;
+        w.flow.sampleAt = (t) => goodSample(t);
+        await w.run(seconds, () => w.rx.live(7, { fps }));
+        return thread;
+    }
+    const ok = (w: World, thread: string) => w.chat.texts(thread).some((x) => x.includes("映像は問題なく届いています"));
+
+    it("スレッドを作った直後に [60 fps] [30 fps] [その他] で聞き、答えるまで計測に進まない", async () => {
+        const w = makeWorld();
+        const thread = await stream(w, undefined, 60);
+        const q = w.chat.posts.find((p) => p.msg.content.includes("本番で送る映像の **fps**"))!;
+        assert.deepEqual(q.msg.buttons!.map((b) => b.label), ["60 fps", "30 fps", "その他"]);
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("先に、上の質問 (本番で送る fps) に答えてください")));
+        assert.ok(!ok(w, thread));
+        await press(w, thread, "fps-60");
+        await w.run(140, () => w.rx.live(7));
+        assert.ok(ok(w, thread));
+        assert.match(w.chat.edited.get(`M${w.chat.posts.indexOf(q) + 1}`)!.content, /→ \*\*60 fps\*\*/);
+    });
+
+    it("答えないまま 20 分で中断する", async () => {
+        const w = makeWorld();
+        const thread = await stream(w, undefined, 60, 1210);
+        assert.equal(w.chat.texts(thread).filter((x) => x.includes("本番で送る fps) に答えてください")).length, 2);
+        assert.match(String(w.sheet.rows[0]![col("理由")]), /質問 \(fps、web カメラとマイク\) に答えないまま時間切れ/);
+        assert.equal(w.sheet.rows[0]![kFps], "答えていない");
+    });
+
+    it("SRT: 30 fps を選び、30 fps で届いていれば OK", async () => {
+        const w = makeWorld();
+        w.flow.meta = meta(30);
+        const thread = await stream(w, "30", 30);
+        assert.ok(ok(w, thread));
+        await w.service.cancel("U1");
+        assert.equal(w.sheet.rows[0]![kFps], "30");
+    });
+
+    it("SRT: 選択と届いた fps が違えば、直るまで止める。OBS を直して配信し直したら進む。運営には知らせない", async () => {
+        const w = makeWorld();
+        w.flow.meta = meta(30);
+        const thread = await stream(w, "60", 30, 60);
+        assert.ok(
+            w.chat.texts(thread).includes(
+                "OBS から届いている映像は 30 fps ですが、本番で送る fps は 60 fps と選択しています。\nOBS の出力の fps を 60 にして、配信し直してください。\n選択が誤っている場合は、正しい fps を選択し直してください。",
+            ),
+        );
+        assert.ok(!ok(w, thread));
+        assert.ok(!w.chat.opsLog.some((l) => l.includes("fps")), w.chat.opsLog.join("\n"));
+        w.flow.meta = meta(60);
+        await w.run(150, () => w.rx.live(7, { fps: 60 }));
+        assert.ok(ok(w, thread));
+    });
+
+    it("SRT: 食い違っているときに正しい fps を選択し直したら進む", async () => {
+        const w = makeWorld();
+        w.flow.meta = meta(30);
+        const thread = await stream(w, "60", 30, 30);
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("60 fps と選択しています")));
+        await press(w, thread, "fps-30");
+        await w.run(140, () => w.rx.live(7, { fps: 30 }));
+        assert.ok(ok(w, thread));
+        await w.service.cancel("U1");
+        assert.equal(w.sheet.rows[0]![kFps], "30");
+    });
+
+    it("SRT: 計測の判定のときに読み直し、食い違っていれば止める", async () => {
+        const w = makeWorld();
+        w.flow.meta = meta(60);
+        w.autoFps.answer = "60";
+        await w.service.start(U1, "C-test", undefined, "ja");
+        await w.flush();
+        const thread = w.chat.threads[0]!.id;
+        w.flow.sampleAt = (t) => goodSample(t);
+        await w.run(3, () => w.rx.live(7));
+        w.flow.meta = meta(30);
+        await w.run(140, () => w.rx.live(7, { fps: 30 }));
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("OBS から届いている映像は 30 fps ですが")));
+        assert.ok(!ok(w, thread));
+        await w.service.cancel("U1");
+        assert.equal(w.sheet.rows[0]![kFps], "60 (届いたのは 30 fps)");
+    });
+
+    it("SRT: 60 fps で送っているのに 30 fps しか届かなければ、送出側の問題として SRT の上限を試す", async () => {
+        const w = makeWorld();
+        const thread = await stream(w, "60", 30);
+        assert.ok(!ok(w, thread));
+        assert.ok(w.chat.opsLog.some((l) => l.includes("SRT の上限を試します") && l.includes("デコードが安定しない")), w.chat.opsLog.join("\n"));
+    });
+
+    it("SRT: メタデータが読めなければ、選択した fps を基準にする。「その他」なら fps では判定せず、運営にそう伝える", async () => {
+        const a = makeWorld();
+        a.flow.meta = undefined;
+        const ta = await stream(a, "60", 30);
+        assert.ok(!ok(a, ta));
+        const b = makeWorld();
+        b.flow.meta = undefined;
+        const tb = await stream(b, "other", 30);
+        assert.ok(ok(b, tb));
+        assert.ok(b.chat.opsLog.some((l) => l.includes("映像 OK") && l.includes("fps は判定していません")));
+        await b.service.cancel("U1");
+        assert.equal(b.sheet.rows[0]![kFps], "その他");
+    });
+
+    /**
+     * 準備の間に運営が RTMP に切り替え、SRT を通らずに RTMP で始める (SRT のメタデータは読まない)。
+     * fps の答えを決めて (undefined なら答えない)、RTMP で届いてから seconds 秒進める
+     */
+    async function startRtmp(w: World, answer: string | undefined, fps: number, seconds: number) {
+        w.autoFps.answer = answer;
+        const activate = holdFlow(w);
+        await w.service.start(U1, "C-test", undefined, "ja");
+        await w.flush();
+        const thread = w.chat.threads[0]!.id;
+        await w.service.forceRtmp("U1");
+        activate();
+        await w.flush();
+        await press(w, thread, "set");
+        await w.run(seconds, () => w.rx.live(8, { fps }));
+        assert.ok(!w.chat.texts(thread).some((x) => x.includes("srt://")), "SRT を通っていない");
+        return thread;
+    }
+
+    it("RTMP で始めた: 答えるまで計測に進まず、選択した fps (30) を基準にする", async () => {
+        const w = makeWorld();
+        const thread = await startRtmp(w, undefined, 30, 70);
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("RTMP で届きました")));
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("先に、上の質問 (本番で送る fps) に答えてください")));
+        assert.ok(!rtmpOk(w, thread));
+        await press(w, thread, "fps-30");
+        await w.run(70, () => w.rx.live(8, { fps: 30 }));
+        assert.ok(rtmpOk(w, thread), w.chat.texts(thread).join("\n---\n"));
+        assert.ok(!w.chat.opsLog.some((l) => l.includes("fps は判定していません")));
+        await w.service.cancel("U1");
+        assert.equal(w.sheet.rows[0]![kFps], "30");
+    });
+
+    it("RTMP で始めた: 選択 (60) に足りなければ、平均を見せてボタンを出す", async () => {
+        const w = makeWorld();
+        const thread = await startRtmp(w, "60", 30, 70);
+        const msg = w.chat.lastPost(thread)!;
+        assert.equal(msg.content, "RTMP でも映像が安定しませんでした。受信した映像は平均 30 fps で、本番で送る fps は 60 fps と選択しています。");
+        assert.deepEqual(msg.buttons!.map((b) => b.label), ["fpsを回答し直す", "再測定", "完了"]);
+    });
+
+    it("RTMP で始めた: 選択 (30) より明らかに多ければ、平均を見せてボタンを出す", async () => {
+        const w = makeWorld();
+        const thread = await startRtmp(w, "30", 60, 70);
+        const msg = w.chat.lastPost(thread)!;
+        assert.equal(msg.content, "受信した映像は平均 60 fps で、本番で送る fps は 30 fps と選択しています。");
+        assert.deepEqual(msg.buttons!.map((b) => b.label), ["fpsを回答し直す", "再測定", "完了"]);
+    });
+
+    it("RTMP で始めた: 「その他」なら基準が無いので fps では判定せず、運営にそう伝える", async () => {
+        const w = makeWorld();
+        const thread = await startRtmp(w, "other", 30, 70);
+        assert.ok(rtmpOk(w, thread), w.chat.texts(thread).join("\n---\n"));
+        assert.ok(w.chat.opsLog.some((l) => l.includes("映像 OK") && l.includes("RTMP") && l.includes("fps は判定していません")));
+    });
+
+    /** SRT で取りこぼして RTMP に案内され、RTMP で届いて 70 秒進める */
+    async function viaRtmp(w: World, answer: string, srtFps: number, rtmpFps: number) {
+        w.flow.meta = meta(srtFps);
+        w.autoFps.answer = answer;
+        await w.service.start(U1, "C-test", undefined, "ja");
+        await w.flush();
+        const thread = w.chat.threads[0]!.id;
+        const t0 = Math.floor(w.clock.t / 1000);
+        w.flow.sampleAt = (t) => ({ ...goodSample(t), notRecovered: t >= t0 ? 2 : 0 });
+        await w.run(80, () => w.rx.live(7, { fps: srtFps }));
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("RTMP で試します")), w.chat.texts(thread).join("\n---\n"));
+        await press(w, thread, "set");
+        await w.run(70, () => w.rx.live(8, { fps: rtmpFps }));
+        return thread;
+    }
+    const rtmpWorld = () => makeWorld("latency: { maxRaises: 0, maxUs: 100000 }\n");
+    const rtmpOk = (w: World, thread: string) => w.chat.texts(thread).some((x) => x.includes("RTMP で映像は問題なく届いています"));
+
+    it("RTMP: 30 fps を選び、30 fps で届いていれば OK", async () => {
+        const w = rtmpWorld();
+        const thread = await viaRtmp(w, "30", 30, 30);
+        assert.ok(rtmpOk(w, thread), w.chat.opsLog.join("\n"));
+    });
+
+    it("RTMP: 選択に足りなければ、平均を見せて [fpsを回答し直す] [再測定] [完了] を出す。再測定で測り直す", async () => {
+        const w = rtmpWorld();
+        const thread = await viaRtmp(w, "60", 60, 30);
+        const msg = w.chat.lastPost(thread)!;
+        assert.equal(msg.content, "RTMP でも映像が安定しませんでした。受信した映像は平均 30 fps で、本番で送る fps は 60 fps と選択しています。");
+        assert.deepEqual(msg.buttons!.map((b) => b.label), ["fpsを回答し直す", "再測定", "完了"]);
+        assert.ok(w.chat.opsLog.some((l) => l.includes("RTMP でも安定しません") && l.includes("選択 60")));
+        assert.ok(!w.chat.texts(thread).some((x) => x.includes("音声の確認は続けて進めます")));
+        await press(w, thread, "remeasure");
+        await w.run(70, () => w.rx.live(8, { fps: 60 }));
+        assert.ok(rtmpOk(w, thread));
+    });
+
+    it("RTMP: [fpsを回答し直す] で質問を出し直し、選んだら測り直す", async () => {
+        const w = rtmpWorld();
+        const thread = await viaRtmp(w, "60", 60, 30);
+        w.autoFps.answer = undefined;
+        await press(w, thread, "fps-again");
+        assert.ok(w.chat.lastPost(thread)!.content.includes("本番で送る映像の **fps**"));
+        await press(w, thread, "fps-30");
+        await w.run(70, () => w.rx.live(8, { fps: 30 }));
+        assert.ok(rtmpOk(w, thread));
+        await w.service.cancel("U1");
+        assert.equal(w.sheet.rows[0]![kFps], "30");
+    });
+
+    it("RTMP: 選択より明らかに多ければ、平均を見せてボタンを出す。[完了] で映像は NG のまま音声のチェックに進む", async () => {
+        const w = rtmpWorld();
+        const thread = await viaRtmp(w, "30", 30, 60);
+        const msg = w.chat.lastPost(thread)!;
+        assert.equal(msg.content, "受信した映像は平均 60 fps で、本番で送る fps は 30 fps と選択しています。");
+        assert.deepEqual(msg.buttons!.map((b) => b.label), ["fpsを回答し直す", "再測定", "完了"]);
+        assert.ok(!w.chat.opsLog.some((l) => l.includes("RTMP でも安定しません")));
+        await press(w, thread, "fps-done");
+        assert.ok(!rtmpOk(w, thread));
+        assert.match(await w.service.status("U1"), /: checks/);
+        await w.service.cancel("U1");
+        assert.equal(w.sheet.rows[0]![col("映像の判定")], "NG");
+    });
+
+    it("RTMP: どのボタンも押さなければ 10 分で催促し、20 分で映像は NG のまま音声のチェックに進む", async () => {
+        const w = rtmpWorld();
+        const thread = await viaRtmp(w, "60", 60, 30);
+        await w.run(601, () => w.rx.live(8, { fps: 30 }));
+        assert.ok(w.chat.texts(thread).some((x) => x.includes("上のメッセージのボタンを押してください")));
+        await w.run(600, () => w.rx.live(8, { fps: 30 }));
+        await w.service.cancel("U1");
+        assert.equal(w.sheet.rows[0]![col("映像の判定")], "NG");
     });
 });
 
@@ -813,23 +1054,23 @@ describe("latency の調整と RTMP", () => {
     });
 });
 
-describe("準備の間に RTMP に切り替える", () => {
-    /** フローの開始を STARTING のまま止めておく。返す関数を呼ぶと、フローが ACTIVE になり、準備の待ちが進む */
-    function holdFlow(w: World): () => void {
-        let release!: () => void;
-        const gate = new Promise<void>((r) => (release = r));
-        w.flow.start = async () => {
-            w.flow.started++;
-            w.flow.status = "STARTING";
-        };
-        w.setSleep(() => gate);
-        return () => {
-            w.flow.status = "ACTIVE";
-            w.setSleep(async () => undefined);
-            release();
-        };
-    }
+/** フローの開始を STARTING のまま止めておく。返す関数を呼ぶと、フローが ACTIVE になり、準備の待ちが進む */
+function holdFlow(w: World): () => void {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    w.flow.start = async () => {
+        w.flow.started++;
+        w.flow.status = "STARTING";
+    };
+    w.setSleep(() => gate);
+    return () => {
+        w.flow.status = "ACTIVE";
+        w.setSleep(async () => undefined);
+        release();
+    };
+}
 
+describe("準備の間に RTMP に切り替える", () => {
     it("SRT の案内を出さずに RTMP で始め、SRT の枠を空けて、bot が開始したフローを止める", async () => {
         const w = makeWorld();
         const activate = holdFlow(w);
@@ -1766,7 +2007,7 @@ describe("本番で web カメラとマイクを使うか", () => {
         await w.run(601, () => w.rx.live(7));
         assert.equal(w.chat.texts(thread).filter((x) => x.includes("先に、上の質問")).length, 2);
         await w.run(600, () => w.rx.live(7));
-        assert.match(String(w.sheet.rows[0]![col("理由")]), /web カメラとマイクを使うかに答えないまま時間切れ/);
+        assert.match(String(w.sheet.rows[0]![col("理由")]), /質問 \(fps、web カメラとマイク\) に答えないまま時間切れ/);
         assert.equal(w.sheet.rows[0]![kUsage], "カメラ: 答えていない / マイク: 答えていない");
     });
 
